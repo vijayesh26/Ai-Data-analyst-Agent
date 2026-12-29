@@ -11,7 +11,8 @@ import matplotlib
 import pandas as pd
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -37,7 +38,10 @@ def _render_trend_chart_png(trend: dict[str, Any]) -> io.BytesIO | None:
         return None
     periods = [p["period"] for p in series]
     values = [p["value"] for p in series]
-    fig, ax = plt.subplots(figsize=(6.5, 2.4), dpi=130)
+    # Thread-safe object-oriented Matplotlib API (safe inside background worker threads)
+    fig = Figure(figsize=(6.5, 2.4), dpi=130)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
     ax.plot(periods, values, marker="o", linewidth=2, color="#2563eb")
     ax.set_title(f"{trend['metric']} ({trend['grain'].title()}ly Trend)", fontsize=10, fontweight="bold")
     ax.tick_params(axis="x", rotation=30, labelsize=7)
@@ -46,7 +50,6 @@ def _render_trend_chart_png(trend: dict[str, Any]) -> io.BytesIO | None:
     fig.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png")
-    plt.close(fig)
     buf.seek(0)
     return buf
 

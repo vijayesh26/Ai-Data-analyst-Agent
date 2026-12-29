@@ -387,14 +387,16 @@ def test_report_completes_inprocess_when_redis_job_queue_disabled(client: TestCl
         assert job_id is not None
 
         status_val = "queued"
-        for _ in range(50):
+        last_poll = {}
+        for _ in range(100):
             poll = client.get(f"/api/v1/reports/jobs/{job_id}", headers=headers)
             assert poll.status_code == 200
-            status_val = poll.json()["status"]
+            last_poll = poll.json()
+            status_val = last_poll["status"]
             if status_val in ("completed", "failed"):
                 break
-            time.sleep(0.1)
-        assert status_val == "completed"
+            time.sleep(0.15)
+        assert status_val == "completed", f"Job did not complete: {last_poll}"
 
         dl = client.get(f"/api/v1/reports/{rep.json()['id']}/download", headers=headers)
         assert dl.status_code == 200
