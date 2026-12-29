@@ -170,15 +170,16 @@ def enqueue_report_job(db: Session, owner_id: str, report_id: str) -> Background
     db.commit()
     db.refresh(job)
 
-    redis_client = _get_redis_client()
+    redis_client = _get_redis_client() if settings.use_redis_job_queue else None
     if redis_client is not None:
         redis_client.rpush(
             settings.job_queue_name,
             json.dumps({"job_id": job.id, "job_type": "generate_report", "report_id": report_id}),
         )
         logger.info("Enqueued job %s to Redis queue '%s'", job.id, settings.job_queue_name)
-    elif settings.job_fallback_inprocess:
-        logger.info("Redis unavailable; executing job %s in background thread pool", job.id)
+    elif not settings.use_redis_job_queue or settings.job_fallback_inprocess:
+        mode = "USE_REDIS_JOB_QUEUE=false" if not settings.use_redis_job_queue else "Redis unavailable"
+        logger.info("%s; executing job %s in background thread pool", mode, job.id)
         _executor.submit(execute_report_job, report_id, job.id)
     else:
         raise RuntimeError("Redis queue is unavailable and in-process fallback is disabled.")

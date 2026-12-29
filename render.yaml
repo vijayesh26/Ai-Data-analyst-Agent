@@ -36,6 +36,10 @@ services:
           type: redis
           name: ai-analyst-redis
           property: connectionString
+      - key: USE_REDIS_JOB_QUEUE
+        value: "false"
+      - key: JOB_FALLBACK_INPROCESS
+        value: "true"
       - key: STORAGE_DIR
         value: /app/storage
       - key: SANDBOX_MODE

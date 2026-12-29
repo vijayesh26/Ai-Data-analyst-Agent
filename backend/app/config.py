@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     # Redis & background jobs
     redis_url: str = "redis://localhost:6379/0"
     job_queue_name: str = "analyst_jobs"
+    use_redis_job_queue: bool = True  # Set false on single-disk hosts (e.g. Render) to run jobs in-process while keeping Redis for rate limiting
     job_fallback_inprocess: bool = True
 
     # Storage & upload validation

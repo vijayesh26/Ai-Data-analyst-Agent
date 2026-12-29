@@ -338,3 +338,66 @@ def test_sample_dataset_exact_natural_language_questions(tmp_path):
         kind, args, _ = _run(bad_q)
         assert kind == "request_clarification", f"Expected refusal for {bad_q!r}, got {args}"
         assert "cannot reliably answer" in args["question"].lower()
+
+
+# ---------------------------------------------------------------------------
+# Render single-disk deployment: USE_REDIS_JOB_QUEUE=false runs reports in-process
+# ---------------------------------------------------------------------------
+def test_report_completes_inprocess_when_redis_job_queue_disabled(client: TestClient, monkeypatch):
+    import time
+    from unittest.mock import patch
+
+    from tests.conftest import build_sales_csv_bytes
+
+    # Verify render.yaml disables Redis job queue while keeping REDIS_URL for rate limiting
+    render_cfg = yaml.safe_load((REPO_ROOT / "render.yaml").read_text(encoding="utf-8"))
+    backend_svc = next(s for s in render_cfg["services"] if s["name"] == "ai-analyst-backend")
+    env_map = {e["key"]: e for e in backend_svc["envVars"]}
+    assert env_map["USE_REDIS_JOB_QUEUE"]["value"] == "false"
+    assert "REDIS_URL" in env_map
+
+    monkeypatch.setenv("USE_REDIS_JOB_QUEUE", "false")
+    monkeypatch.setenv("JOB_FALLBACK_INPROCESS", "false")  # Proves it runs in-process even without fallback flag
+    get_settings.cache_clear()
+    try:
+        headers, _ = make_auth_headers(client, "render@example.com")
+        ds = client.post(
+            "/api/v1/datasets/upload",
+            headers=headers,
+            files={"file": ("sales.csv", build_sales_csv_bytes(False), "text/csv")},
+        ).json()
+
+        # Fail immediately if enqueue_report_job ever tries to touch Redis when USE_REDIS_JOB_QUEUE=false
+        def _must_not_call_redis():
+            raise AssertionError("Redis job queue must be skipped when USE_REDIS_JOB_QUEUE=false")
+
+        with patch("app.services.jobs._get_redis_client", side_effect=_must_not_call_redis):
+            rep = client.post(
+                "/api/v1/reports",
+                headers=headers,
+                json={
+                    "dataset_id": ds["id"],
+                    "title": "Render In-Process PDF",
+                    "report_format": "pdf",
+                    "run_async": True,
+                },
+            )
+        assert rep.status_code == 201, rep.text
+        job_id = rep.json()["job_id"]
+        assert job_id is not None
+
+        status_val = "queued"
+        for _ in range(50):
+            poll = client.get(f"/api/v1/reports/jobs/{job_id}", headers=headers)
+            assert poll.status_code == 200
+            status_val = poll.json()["status"]
+            if status_val in ("completed", "failed"):
+                break
+            time.sleep(0.1)
+        assert status_val == "completed"
+
+        dl = client.get(f"/api/v1/reports/{rep.json()['id']}/download", headers=headers)
+        assert dl.status_code == 200
+        assert dl.content.startswith(b"%PDF")
+    finally:
+        get_settings.cache_clear()
