@@ -129,6 +129,16 @@ class Settings(BaseSettings):
             raise ValueError(f"Unsupported SANDBOX_MODE: {value}")
         return normalized
 
+    @field_validator("database_url")
+    @classmethod
+    def normalize_database_url(cls, value: str) -> str:
+        url = value.strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg2://" + url[len("postgres://") :]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg2://" + url[len("postgresql://") :]
+        return url
+
     @field_validator("initial_admin_email")
     @classmethod
     def normalize_admin_email(cls, value: str) -> str:

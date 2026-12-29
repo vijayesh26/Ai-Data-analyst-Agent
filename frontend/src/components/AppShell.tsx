@@ -120,7 +120,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <span className="text-sm font-semibold">AI Data Analyst Agent</span>
           <ThemeToggle />
         </header>
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 md:p-8">{children}</main>
+        <main className="mx-auto w-full max-w-7xl min-w-0 flex-1 overflow-x-hidden p-4 md:p-8">{children}</main>
       </div>
     </div>
   );

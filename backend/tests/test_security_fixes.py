@@ -403,3 +403,46 @@ def test_report_completes_inprocess_when_redis_job_queue_disabled(client: TestCl
         assert dl.content.startswith(b"%PDF")
     finally:
         get_settings.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# Cloud Render HTTPS & HTTPS-only Capacitor mobile app verification
+# ---------------------------------------------------------------------------
+def test_cloud_render_and_https_only_mobile_config():
+    import json
+
+    # 1. Settings normalizes Render's postgres:// and postgresql:// URLs for SQLAlchemy 2.x
+    s1 = Settings(_env_file=None, jwt_secret_key="x" * 48, database_url="postgres://u:p@h:5432/db")
+    s2 = Settings(_env_file=None, jwt_secret_key="x" * 48, database_url="postgresql://u:p@h:5432/db")
+    assert s1.database_url == "postgresql+psycopg2://u:p@h:5432/db"
+    assert s2.database_url == "postgresql+psycopg2://u:p@h:5432/db"
+
+    # 2. render.yaml HTTPS URLs & strict sandbox isolation (zero DB/secret env vars, zero disk)
+    render_cfg = yaml.safe_load((REPO_ROOT / "render.yaml").read_text(encoding="utf-8"))
+    svcs = {s["name"]: s for s in render_cfg["services"]}
+
+    backend_env = {e["key"]: e.get("value") for e in svcs["ai-analyst-backend"]["envVars"]}
+    frontend_env = {e["key"]: e.get("value") for e in svcs["ai-analyst-frontend"]["envVars"]}
+    assert str(backend_env["ALLOWED_ORIGINS"]).startswith("https://")
+    assert str(frontend_env["NEXT_PUBLIC_API_URL"]).startswith("https://")
+    assert str(frontend_env["NEXT_PUBLIC_API_URL"]).endswith("/api/v1")
+
+    sbx = svcs["ai-analyst-sandbox"]
+    sbx_keys = {e["key"] for e in sbx.get("envVars", [])}
+    assert sbx_keys == {"SANDBOX_PORT"}
+    assert "disk" not in sbx
+
+    # 3. Mobile app: HTTPS-only cloud URL, NO Server address screen, NO port 8000 health check, NO debug cleartext overlay
+    cap = json.loads((REPO_ROOT / "mobile" / "capacitor.config.json").read_text(encoding="utf-8"))
+    assert cap["server"]["url"].startswith("https://")
+    assert cap["server"]["cleartext"] is False
+    assert cap["server"]["androidScheme"] == "https"
+    assert "*" not in cap["server"]["allowNavigation"]
+
+    nsc = (REPO_ROOT / "mobile" / "android" / "app" / "src" / "main" / "res" / "xml" / "network_security_config.xml").read_text(encoding="utf-8")
+    assert 'cleartextTrafficPermitted="false"' in nsc
+    assert not (REPO_ROOT / "mobile" / "android" / "app" / "src" / "debug" / "AndroidManifest.xml").exists()
+
+    app_js = (REPO_ROOT / "mobile" / "www" / "app.js").read_text(encoding="utf-8")
+    assert ":8000" not in app_js
+    assert "serverInput" not in app_js

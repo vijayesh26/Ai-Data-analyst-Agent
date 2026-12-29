@@ -36,6 +36,8 @@ html,
 body {
   margin: 0;
   padding: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   background-color: rgb(var(--bg));
   color: rgb(var(--text));
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";

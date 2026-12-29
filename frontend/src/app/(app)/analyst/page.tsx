@@ -195,7 +195,7 @@ function AnalystWorkspace() {
       </aside>
 
       {/* Chat Area */}
-      <section className="card flex min-h-[75vh] flex-col">
+      <section className="card flex min-h-[75vh] min-w-0 flex-col">
         <header className="flex items-center justify-between border-b px-4 py-3">
           <div>
             <h1 className="text-base font-semibold">AI Data Analyst</h1>
@@ -207,7 +207,7 @@ function AnalystWorkspace() {
           {toast && <span className="text-xs font-medium text-emerald-500">{toast}</span>}
         </header>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        <div className="min-w-0 flex-1 space-y-4 overflow-y-auto p-4">
           {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
           {messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center py-12 text-center">

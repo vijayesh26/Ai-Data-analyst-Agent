@@ -15,7 +15,27 @@ import type {
   User,
 } from "./types";
 
-const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1").replace(/\/$/, "");
+interface AndroidBridge {
+  saveBase64File: (base64: string, filename: string, mimeType: string) => boolean;
+}
+
+declare global {
+  interface Window {
+    AndroidBridge?: AndroidBridge;
+  }
+}
+
+export function getApiBase(): string {
+  const envUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (envUrl) {
+    return envUrl.replace(/\/$/, "");
+  }
+  if (typeof window !== "undefined" && window.location.hostname) {
+    const protocol = window.location.protocol === "https:" ? "https:" : "http:";
+    return `${protocol}//${window.location.hostname}:8000/api/v1`;
+  }
+  return "http://localhost:8000/api/v1";
+}
 
 const ACCESS_KEY = "analyst_access_token";
 const REFRESH_KEY = "analyst_refresh_token";
@@ -49,7 +69,7 @@ async function tryRefreshToken(): Promise<string | null> {
   if (typeof window === "undefined") return null;
   const refresh = localStorage.getItem(REFRESH_KEY);
   if (!refresh) return null;
-  const res = await fetch(`${API_BASE}/auth/refresh`, {
+  const res = await fetch(`${getApiBase()}/auth/refresh`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ refresh_token: refresh }),
@@ -71,7 +91,7 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true): P
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const res = await fetch(`${getApiBase()}${path}`, { ...init, headers });
 
   if (res.status === 401 && retry && !path.startsWith("/auth/login") && !path.startsWith("/auth/refresh")) {
     const renewed = await tryRefreshToken();
@@ -99,11 +119,29 @@ async function downloadBlob(path: string, filename: string): Promise<void> {
   const token = getStoredToken();
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}${path}`, { headers });
+  const res = await fetch(`${getApiBase()}${path}`, { headers });
   if (!res.ok) {
     throw new ApiError(res.status, `Download failed (${res.status})`);
   }
   const blob = await res.blob();
+  if (typeof window !== "undefined" && window.AndroidBridge?.saveBase64File) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Failed to read downloaded file"));
+      reader.readAsDataURL(blob);
+    });
+    const base64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : dataUrl;
+    const saved = window.AndroidBridge.saveBase64File(
+      base64,
+      filename,
+      blob.type || "application/octet-stream"
+    );
+    if (!saved) {
+      throw new ApiError(500, "Could not save file to Downloads on Android.");
+    }
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

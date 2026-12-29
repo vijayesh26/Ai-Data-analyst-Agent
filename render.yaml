@@ -1,5 +1,22 @@
+# Render Blueprint — AI Data Analyst Agent
+#
+# COST WARNING: All plans below (standard / starter + 10GB disk) are PAID Render plans.
+# Review pricing in the Render Dashboard before approving creation.
+#
+# SANDBOX NETWORK NOTE:
+# - ai-analyst-sandbox has NO database URL, NO Redis URL, NO JWT secret, NO API keys,
+#   and NO shared disk mount.
+# - However, unlike docker-compose.yml (`sandbox_net: internal: true`), Render's private
+#   network does NOT block outbound internet or workspace-internal egress at the OS level;
+#   egress restrictions inside Render rely on the sandbox runtime guards (disabled sockets,
+#   exec, file readers, AST & SQL validators).
+#
+# URL NOTE:
+# - Update ALLOWED_ORIGINS and NEXT_PUBLIC_API_URL if Render appends a random suffix
+#   to your generated *.onrender.com hostnames.
+
 services:
-  # Isolated code-execution sandbox (private network only — no public URL, no DB, no secrets)
+  # Isolated code-execution sandbox (private service — no public URL, no DB, no secrets, no disk)
   - type: pserv
     name: ai-analyst-sandbox
     runtime: docker
@@ -55,7 +72,7 @@ services:
       - key: INITIAL_ADMIN_PASSWORD
         sync: false
       - key: ALLOWED_ORIGINS
-        sync: false
+        value: https://ai-analyst-frontend.onrender.com
 
   # Next.js Frontend
   - type: web
@@ -68,9 +85,9 @@ services:
       - key: NODE_ENV
         value: production
       - key: NEXT_PUBLIC_API_URL
-        sync: false
+        value: https://ai-analyst-backend.onrender.com/api/v1
 
-  # Redis queue for rate limiting & background jobs
+  # Redis (rate limiting only on Render; report jobs run in-process)
   - type: redis
     name: ai-analyst-redis
     plan: starter
