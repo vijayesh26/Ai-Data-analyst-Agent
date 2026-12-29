@@ -12,6 +12,7 @@ Supports three execution backends selected via SANDBOX_MODE:
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import logging
 import os
@@ -158,6 +159,45 @@ _FORBIDDEN_ATTRS = {
     "common",
     "system",
     "popen",
+    "read_parquet",
+    "read_csv",
+    "read_excel",
+    "read_table",
+    "read_fwf",
+    "read_json",
+    "read_html",
+    "read_xml",
+    "read_hdf",
+    "read_feather",
+    "read_orc",
+    "read_pickle",
+    "read_sql",
+    "read_sql_query",
+    "read_sql_table",
+    "read_stata",
+    "read_sas",
+    "read_spss",
+    "read_gbq",
+    "read_clipboard",
+    "ExcelFile",
+    "HDFStore",
+    "to_parquet",
+    "to_csv",
+    "to_excel",
+    "to_feather",
+    "to_hdf",
+    "to_pickle",
+    "to_orc",
+    "to_sql",
+    "to_stata",
+    "to_xml",
+    "loadtxt",
+    "genfromtxt",
+    "fromfile",
+    "memmap",
+    "savez",
+    "savez_compressed",
+    "savetxt",
 }
 
 
@@ -307,14 +347,15 @@ def _execute_via_container(
 ) -> SandboxResult:
     settings = get_settings()
     start = time.perf_counter()
-    rel_path = src_path.resolve().relative_to(settings.storage_path).as_posix()
     url = settings.sandbox_service_url.rstrip("/") + "/execute"
     try:
+        # Send ONLY the current request's dataset bytes — sandbox has NO shared storage mount!
+        parquet_b64 = base64.b64encode(src_path.read_bytes()).decode("ascii")
         with httpx.Client(timeout=timeout_s + 5.0) as client:
             resp = client.post(
                 url,
                 json={
-                    "relative_parquet_path": rel_path,
+                    "parquet_b64": parquet_b64,
                     "language": lang,
                     "code": validated_code,
                     "timeout_s": timeout_s,
@@ -339,7 +380,7 @@ def _execute_via_container(
         lang=lang,
         validated_code=validated_code,
         elapsed_ms=elapsed_ms,
-        peak_mem=0.0,
+        peak_mem=float((parsed or {}).get("peak_delta_mb", 0.0)),
         backend="container",
     )
 
@@ -450,9 +491,11 @@ def _execute_via_subprocess(
             "OPENBLAS_NUM_THREADS": "1",
             "OMP_NUM_THREADS": "1",
         }
+        ready_file = Path(tmp_dir) / "ready.json"
         payload = json.dumps(
             {
                 "parquet_path": str(ro_data_path),
+                "ready_file": str(ready_file),
                 "language": lang,
                 "code": validated_code,
                 "memory_mb": mem_mb,
@@ -475,11 +518,20 @@ def _execute_via_subprocess(
         stop_watch = threading.Event()
 
         def _memory_watchdog() -> None:
+            """Enforce mem_mb STRICTLY ON TOP of post-import baseline RSS (works with pandas/pyarrow on Linux & Windows)."""
             nonlocal peak_mem
+            baseline_mb: float | None = None
             try:
                 p = psutil.Process(proc.pid)
                 while not stop_watch.is_set() and proc.poll() is None:
-                    try:
+                    if baseline_mb is None and ready_file.exists():
+                        try:
+                            baseline_mb = float(
+                                json.loads(ready_file.read_text(encoding="utf-8")).get("baseline_rss_mb", 0.0)
+                            )
+                        except Exception:  # noqa: S110
+                            pass
+                    if baseline_mb is not None:
                         procs = [p]
                         try:
                             procs.extend(p.children(recursive=True))
@@ -491,18 +543,19 @@ def _execute_via_subprocess(
                                 total_rss_mb += member.memory_info().rss / (1024 * 1024)
                             except psutil.NoSuchProcess:
                                 continue
-                        if total_rss_mb > peak_mem:
-                            peak_mem = total_rss_mb
-                        if total_rss_mb > mem_mb:
-                            killed_reason.append(f"Memory limit exceeded ({total_rss_mb:.1f} MB > {mem_mb} MB).")
+                        delta_mb = max(0.0, total_rss_mb - baseline_mb)
+                        if delta_mb > peak_mem:
+                            peak_mem = delta_mb
+                        if delta_mb > mem_mb:
+                            killed_reason.append(
+                                f"Memory limit exceeded ({delta_mb:.1f} MB above baseline > {mem_mb} MB)."
+                            )
                             for member in reversed(procs):
                                 try:
                                     member.kill()
                                 except psutil.NoSuchProcess:
                                     pass
                             break
-                    except psutil.NoSuchProcess:
-                        break
                     stop_watch.wait(0.05)
             except Exception as exc:
                 logger.debug("Memory watchdog exited: %s", exc)

@@ -6,12 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 RUN pip wheel --wheel-dir /wheels \
-    numpy>=1.26.4 \
-    pandas>=2.2.2 \
-    pyarrow>=17.0.0 \
-    duckdb>=1.1.0 \
-    scipy>=1.14.0 \
-    psutil>=6.0.0
+    "numpy>=1.26.4" \
+    "pandas>=2.2.2" \
+    "pyarrow>=17.0.0" \
+    "duckdb>=1.1.0" \
+    "scipy>=1.14.0" \
+    "psutil>=6.0.0"
 
 FROM python:3.11-slim AS runtime
 

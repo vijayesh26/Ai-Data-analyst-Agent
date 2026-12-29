@@ -34,7 +34,9 @@ services:
   # - Separate unprivileged user (UID/GID 65532), distinct from API container user
   # - Internal-only network (no outbound internet, no access to postgres/redis)
   # - Zero secrets / no .env mounted
-  # - Read-only root filesystem & read-only dataset storage mount
+  # - NO shared storage volume mounted — receives ONLY the current request's dataset bytes
+  # - Read-only root filesystem, cap_drop ALL, no-new-privileges
+  # - mem_limit 1g accommodates pandas/pyarrow/duckdb baseline + 512MB per-query headroom
   sandbox:
     build:
       context: ./sandbox
@@ -43,11 +45,8 @@ services:
     user: "65532:65532"
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-    volumes:
-      - analyst_storage:/storage:ro
+      - /tmp:rw,noexec,nosuid,size=128m
     environment:
-      SANDBOX_STORAGE_ROOT: /storage
       SANDBOX_PORT: "9000"
     networks:
       - sandbox_net
@@ -56,7 +55,7 @@ services:
     cap_drop:
       - ALL
     pids_limit: 64
-    mem_limit: 512m
+    mem_limit: 1g
     cpus: 1.0
 
   backend:

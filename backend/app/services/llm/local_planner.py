@@ -3,9 +3,15 @@
 Strict honesty contract:
 - Emits run_sql / run_python / request_clarification tool calls
 - NEVER fabricates numbers; every answer comes from real sandbox execution
-- Parses numeric thresholds, date bounds, year filters, and categorical equality filters into SQL WHERE clauses
-- If ANY filter, date, threshold, or question intent cannot be faithfully translated,
-  it explicitly says it cannot answer reliably rather than silently answering a different question
+- Supports:
+  * Numeric thresholds (>, >=, <, <=, =, !=, between A and B) and OR numeric pairs
+  * Date bounds (after, since, before, until, between/from..to, year YYYY)
+  * Month filters (e.g. 'in May', 'in May 2025', 'in 2025-05', 'during Jan')
+  * Categorical equality filters with TRIM() whitespace normalization & OR lists
+    (e.g. 'in North', 'in North or South', "region = 'North' or 'South'")
+  * Lowest / highest / best / worst / peak month queries
+  * Percentage / share queries (grouped share by category OR filtered share of total rows)
+- Refuses whenever ANY meaningful part of the question is not understood.
 """
 
 from __future__ import annotations
@@ -24,11 +30,50 @@ def _sql_str(val: str) -> str:
     return "'" + val.replace("'", "''") + "'"
 
 
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_MONTH_PATTERN = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+
+_ALLOWED_RESIDUAL_TOKENS = {
+    # Stop words & polite phrasing
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of", "in", "for", "on", "at",
+    "by", "with", "from", "as", "and", "that", "this", "it", "its", "my", "our", "me", "us", "please",
+    "can", "could", "would", "what", "which", "who", "how", "many", "much", "show", "give", "tell",
+    "get", "list", "find", "calculate", "compute", "display", "return", "all", "each", "per", "across",
+    "dataset", "data", "table", "file", "records", "record", "rows", "row", "entries", "entry", "orders",
+    "order", "items", "item", "values", "value", "numbers", "number", "column", "columns", "size",
+    "had", "have", "has", "do", "does", "did", "there",
+    # Aggregation / analytic verbs & nouns handled by this planner
+    "total", "sum", "average", "avg", "mean", "median", "min", "minimum", "max", "maximum", "count",
+    "frequency", "distribution", "breakdown", "compare", "comparison", "top", "bottom", "best", "worst",
+    "highest", "lowest", "largest", "smallest", "least", "peak", "first", "last", "summary", "overview",
+    "describe", "profile", "statistics", "stats", "missing", "null", "nulls", "empty", "na",
+    "correlation", "correlations", "correlate", "correlated", "relationship", "relationships",
+    "trend", "trends", "over", "time", "timeline", "growth", "month", "months", "monthly", "day",
+    "daily", "week", "weekly", "quarter", "quarterly", "year", "years", "yearly", "annual",
+    "outlier", "outliers", "anomaly", "anomalies", "unusual", "spike", "spikes", "extreme", "extremes",
+    "percent", "percentage", "pct", "share", "proportion", "ratio", "rate", "part",
+    "where", "both", "between",
+}
+
 _UNHANDLED_CONSTRAINT_RE = re.compile(
     r"(>=|<=|!=|<>|>|<|"
-    r"\b(?:where|excluding|except|without|unless|neither|greater\s+than|less\s+than|"
-    r"more\s+than|fewer\s+than|at\s+least|at\s+most|above|below|over|under|exceeds?|"
-    r"between|after|before|since|until|during|only\s+for|excluding)\b|"
+    r"\b(?:excluding|except|without|unless|neither|greater\s+than|less\s+than|"
+    r"more\s+than|fewer\s+than|at\s+least|at\s+most|above|below|under|exceeds?|"
+    r"after|before|since|until|during|only|not|or)\b|"
     r"\d{4}-\d{2}-\d{2})",
     re.IGNORECASE,
 )
@@ -72,7 +117,6 @@ class LocalAnalyticalPlanner(LLMProvider):
             ("cost", ("cost", "expense", "spend")),
             ("price", ("price", "rate", "arpu")),
             ("quantity", ("quantity", "qty", "units", "volume")),
-            ("customer", ("customer", "user", "count")),
         ]
         for kw, candidates in hints:
             if kw in q:
@@ -84,7 +128,6 @@ class LocalAnalyticalPlanner(LLMProvider):
     def _pick_dimension_for_grouping(
         self, question: str, schema: list[dict[str, Any]], filtered_cols: set[str]
     ) -> dict[str, Any] | None:
-        """Pick categorical column explicitly targeted by 'by <col>' or 'per <col>' (not filter columns)."""
         ql = question.lower()
         cat_cols = self._by_type(schema, "categorical", "boolean")
         m_group = re.search(r"\b(?:by|per|each|across)\s+([a-z0-9_]+)", ql)
@@ -106,22 +149,21 @@ class LocalAnalyticalPlanner(LLMProvider):
             return max(1, min(100, int(m.group(1))))
         return default
 
+    def _cat_eq_sql(self, col_name: str, val: str) -> str:
+        # TRIM() ensures rows with leading/trailing spaces (e.g. "  North ") match "North" cleanly
+        return f"TRIM(LOWER(CAST({_q(col_name)} AS VARCHAR))) = LOWER({_sql_str(val.strip())})"
+
     def _extract_filters(
         self, question: str, schema: list[dict[str, Any]]
     ) -> tuple[list[str], set[str], list[str], str]:
-        """Extract exact SQL WHERE predicates and track any unparsed constraints.
-
-        Returns:
-            (sql_predicates, filtered_column_names, unparsed_reasons, remaining_unconsumed_text)
-        """
         predicates: list[str] = []
         filtered_cols: set[str] = set()
         unparsed: list[str] = []
         remaining = question
 
-        def _consume(span_start: int, span_end: int) -> None:
+        def _consume(start: int, end: int) -> None:
             nonlocal remaining
-            remaining = remaining[:span_start] + (" " * (span_end - span_start)) + remaining[span_end:]
+            remaining = remaining[:start] + (" " * (end - start)) + remaining[end:]
 
         num_cols = self._by_type(schema, "numeric")
         dt_cols = self._by_type(schema, "datetime")
@@ -147,37 +189,88 @@ class LocalAnalyticalPlanner(LLMProvider):
             filtered_cols.add(dt_col)
             _consume(m.start(), m.end())
 
-        # 2. Single date bounds: after/since/before/until YYYY-MM-DD
+        # 2. YYYY-MM month filter (e.g., "in 2025-05" or "for 2025-05")
+        for m in list(re.finditer(r"\b(?:in|for|during)\s+(\d{4})-(\d{2})\b", remaining, re.IGNORECASE)):
+            if not dt_cols:
+                unparsed.append(f"Month filter '{m.group(0)}' requested, but no datetime column exists.")
+                continue
+            dt_col = dt_cols[0]["name"]
+            yr, mo = int(m.group(1)), int(m.group(2))
+            if 1 <= mo <= 12:
+                predicates.append(
+                    f"(EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {yr} "
+                    f"AND EXTRACT(MONTH FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {mo})"
+                )
+                filtered_cols.add(dt_col)
+                _consume(m.start(), m.end())
+
+        # 3. Single date bounds: after/since/before/until YYYY-MM-DD
         for m in list(
-            re.finditer(
-                r"\b(after|since|before|until)\s+(\d{4}-\d{2}-\d{2})\b",
-                remaining,
-                re.IGNORECASE,
-            )
+            re.finditer(r"\b(after|since|before|until)\s+(\d{4}-\d{2}-\d{2})\b", remaining, re.IGNORECASE)
         ):
             if not dt_cols:
                 unparsed.append(f"Date filter '{m.group(0)}' requested, but no datetime column exists.")
                 continue
             dt_col = dt_cols[0]["name"]
-            kw = m.group(1).lower()
-            d = m.group(2)
-            op = {"after": ">", "since": ">=", "before": "<", "until": "<="}[kw]
-            predicates.append(f"CAST({_q(dt_col)} AS TIMESTAMP) {op} TIMESTAMP {_sql_str(d)}")
+            op = {"after": ">", "since": ">=", "before": "<", "until": "<="}[m.group(1).lower()]
+            predicates.append(f"CAST({_q(dt_col)} AS TIMESTAMP) {op} TIMESTAMP {_sql_str(m.group(2))}")
             filtered_cols.add(dt_col)
             _consume(m.start(), m.end())
 
-        # 3. Year filter: in/during/for 2025
-        for m in list(re.finditer(r"\b(?:in|during|for)\s+(19\d{2}|20\d{2})\b", remaining, re.IGNORECASE)):
+        # 4. Named month filter with optional year: "in May", "in May 2025", "in Jan or Feb"
+        for m in list(
+            re.finditer(
+                rf"\b(?:in|for|during)\s+({_MONTH_PATTERN})(?:\s+(19\d{{2}}|20\d{{2}}))?"
+                rf"(?:\s+or\s+({_MONTH_PATTERN})(?:\s+(19\d{{2}}|20\d{{2}}))?)?\b",
+                remaining,
+                re.IGNORECASE,
+            )
+        ):
+            if not dt_cols:
+                unparsed.append(f"Month filter '{m.group(0)}' requested, but no datetime column exists.")
+                continue
+            dt_col = dt_cols[0]["name"]
+            m1_num = _MONTH_MAP[m.group(1).lower()]
+            y1 = int(m.group(2)) if m.group(2) else None
+            clauses = []
+            c1 = f"EXTRACT(MONTH FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {m1_num}"
+            if y1:
+                c1 = f"({c1} AND EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {y1})"
+            clauses.append(c1)
+            if m.group(3):
+                m2_num = _MONTH_MAP[m.group(3).lower()]
+                y2 = int(m.group(4)) if m.group(4) else y1
+                c2 = f"EXTRACT(MONTH FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {m2_num}"
+                if y2:
+                    c2 = f"({c2} AND EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {y2})"
+                clauses.append(c2)
+            predicates.append(clauses[0] if len(clauses) == 1 else f"({' OR '.join(clauses)})")
+            filtered_cols.add(dt_col)
+            _consume(m.start(), m.end())
+
+        # 5. Year filter: in/during/for 2025 (with optional OR year)
+        for m in list(
+            re.finditer(
+                r"\b(?:in|during|for)\s+(19\d{2}|20\d{2})(?:\s+or\s+(19\d{2}|20\d{2}))?\b",
+                remaining,
+                re.IGNORECASE,
+            )
+        ):
             if not dt_cols:
                 unparsed.append(f"Year filter '{m.group(0)}' requested, but no datetime column exists.")
                 continue
             dt_col = dt_cols[0]["name"]
-            year = int(m.group(1))
-            predicates.append(f"EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {year}")
+            if m.group(2):
+                predicates.append(
+                    f"(EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {int(m.group(1))} "
+                    f"OR EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {int(m.group(2))})"
+                )
+            else:
+                predicates.append(f"EXTRACT(YEAR FROM CAST({_q(dt_col)} AS TIMESTAMP)) = {int(m.group(1))}")
             filtered_cols.add(dt_col)
             _consume(m.start(), m.end())
 
-        # 4. Numeric BETWEEN: <col> between A and B
+        # 6. Numeric BETWEEN: <col> between A and B
         for col in num_cols:
             c_pat = re.escape(col["name"])
             for m in list(
@@ -192,7 +285,7 @@ class LocalAnalyticalPlanner(LLMProvider):
                 filtered_cols.add(col["name"])
                 _consume(m.start(), m.end())
 
-        # 5. Numeric symbol / word comparisons: <col> >= 20, <col> greater than 100, etc.
+        # 7. Numeric comparisons (including OR pairs like `units > 30 or units < 10`)
         op_phrase = (
             r"(>=|<=|!=|<>|>|<|=|"
             r"(?:is\s+)?(?:greater\s+than|more\s+than|over|above|exceeds?)|"
@@ -202,31 +295,40 @@ class LocalAnalyticalPlanner(LLMProvider):
             r"(?:is|equals?))"
         )
         op_map = {
-            ">=": ">=",
-            "<=": "<=",
-            "!=": "!=",
-            "<>": "!=",
-            ">": ">",
-            "<": "<",
-            "=": "=",
-            "greater than": ">",
-            "more than": ">",
-            "over": ">",
-            "above": ">",
-            "exceed": ">",
-            "exceeds": ">",
-            "at least": ">=",
-            "no less than": ">=",
-            "less than": "<",
-            "fewer than": "<",
-            "under": "<",
-            "below": "<",
-            "at most": "<=",
-            "no more than": "<=",
-            "is": "=",
-            "equal": "=",
-            "equals": "=",
+            ">=": ">=", "<=": "<=", "!=": "!=", "<>": "!=", ">": ">", "<": "<", "=": "=",
+            "greater than": ">", "more than": ">", "over": ">", "above": ">", "exceed": ">", "exceeds": ">",
+            "at least": ">=", "no less than": ">=",
+            "less than": "<", "fewer than": "<", "under": "<", "below": "<",
+            "at most": "<=", "no more than": "<=",
+            "is": "=", "equal": "=", "equals": "=",
         }
+
+        def _parse_op(raw: str) -> str | None:
+            norm = re.sub(r"^is\s+", "", re.sub(r"\s+", " ", raw.strip().lower()))
+            return op_map.get(norm) or ("=" if raw.strip().lower() == "is" else None)
+
+        # OR pair first: <col> <op> <num> or <col> <op> <num>
+        for col in num_cols:
+            c_pat = re.escape(col["name"])
+            for m in list(
+                re.finditer(
+                    rf"\b{c_pat}\s+{op_phrase}\s+(-?\d+(?:,\d{{3}})*(?:\.\d+)?)\s+or\s+"
+                    rf"(?:{c_pat}\s+)?{op_phrase}\s+(-?\d+(?:,\d{{3}})*(?:\.\d+)?)\b",
+                    remaining,
+                    re.IGNORECASE,
+                )
+            ):
+                op1, op2 = _parse_op(m.group(1)), _parse_op(m.group(3))
+                if op1 and op2:
+                    v1 = float(m.group(2).replace(",", ""))
+                    v2 = float(m.group(4).replace(",", ""))
+                    predicates.append(
+                        f"(CAST({_q(col['name'])} AS DOUBLE) {op1} {v1} "
+                        f"OR CAST({_q(col['name'])} AS DOUBLE) {op2} {v2})"
+                    )
+                    filtered_cols.add(col["name"])
+                    _consume(m.start(), m.end())
+
         for col in num_cols:
             c_pat = re.escape(col["name"])
             for m in list(
@@ -236,8 +338,7 @@ class LocalAnalyticalPlanner(LLMProvider):
                     re.IGNORECASE,
                 )
             ):
-                raw_op = re.sub(r"^is\s+", "", re.sub(r"\s+", " ", m.group(1).strip().lower()))
-                sql_op = op_map.get(raw_op) or ("=" if m.group(1).strip().lower() == "is" else None)
+                sql_op = _parse_op(m.group(1))
                 if not sql_op:
                     unparsed.append(m.group(0))
                     continue
@@ -246,9 +347,25 @@ class LocalAnalyticalPlanner(LLMProvider):
                 filtered_cols.add(col["name"])
                 _consume(m.start(), m.end())
 
-        # 6. Explicit categorical equality: <col> = 'North' / <col> is North / <col> equals "Software"
+        # 8. Explicit quoted categorical equality & OR pairs:
+        #    region = 'North' or 'South' / region = 'North' or region = 'East'
         for col in cat_cols:
             c_pat = re.escape(col["name"])
+            # OR pair
+            for m in list(
+                re.finditer(
+                    rf"\b{c_pat}\s*(?:=|is|equals?)\s*(['\"])([^'\"]+)\1"
+                    rf"(?:\s+or\s+(?:{c_pat}\s*(?:=|is|equals?)\s*)?(['\"])([^'\"]+)\3)+",
+                    remaining,
+                    re.IGNORECASE,
+                )
+            ):
+                vals = [v for v in re.findall(r"['\"]([^'\"]+)['\"]", m.group(0))]
+                or_sql = " OR ".join(self._cat_eq_sql(col["name"], v) for v in vals)
+                predicates.append(f"({or_sql})")
+                filtered_cols.add(col["name"])
+                _consume(m.start(), m.end())
+            # Single quoted value
             for m in list(
                 re.finditer(
                     rf"\b{c_pat}\s*(?:=|is|equals?)\s*(['\"])([^'\"]+)\1",
@@ -256,49 +373,81 @@ class LocalAnalyticalPlanner(LLMProvider):
                     re.IGNORECASE,
                 )
             ):
-                val = m.group(2).strip()
-                predicates.append(f"LOWER(CAST({_q(col['name'])} AS VARCHAR)) = LOWER({_sql_str(val)})")
+                predicates.append(self._cat_eq_sql(col["name"], m.group(2)))
                 filtered_cols.add(col["name"])
                 _consume(m.start(), m.end())
 
-        # 7. Implicit categorical value matching via sample_values (e.g., "revenue in North")
+        # 9. Implicit categorical value matching (with optional OR list):
+        #    "in North" or "in North or South" (using trimmed sample_values!)
         for col in cat_cols:
             if col["name"] in filtered_cols:
                 continue
-            samples = [str(v).strip() for v in (col.get("sample_values") or []) if v is not None and len(str(v).strip()) >= 2]
-            for sv in sorted(set(samples), key=len, reverse=True):
-                if sv.lower() in {"true", "false", "null", "none", "all", "top", "sum", "avg"}:
-                    continue
-                m = re.search(
-                    rf"\b(?:in|for|of|from|=)\s+{re.escape(sv)}\b",
-                    remaining,
-                    re.IGNORECASE,
-                )
-                if m:
-                    predicates.append(f"LOWER(CAST({_q(col['name'])} AS VARCHAR)) = LOWER({_sql_str(sv)})")
+            samples = [
+                str(v).strip()
+                for v in (col.get("sample_values") or [])
+                if v is not None and len(str(v).strip()) >= 2
+            ]
+            # Filter out generic words that collide with SQL intent
+            samples = [
+                sv for sv in sorted(set(samples), key=len, reverse=True)
+                if sv.lower() not in {"true", "false", "null", "none", "all", "top", "sum", "avg", "row", "rows"}
+            ]
+            if not samples:
+                continue
+            val_pat = "|".join(re.escape(s) for s in samples)
+            m_or = re.search(
+                rf"\b(?:in|for|of|from|=|is)\s+({val_pat})(?:\s+or\s+({val_pat}))+\b",
+                remaining,
+                re.IGNORECASE,
+            )
+            if m_or:
+                matched_vals = [
+                    mv for mv in re.findall(rf"\b({val_pat})\b", m_or.group(0), re.IGNORECASE)
+                ]
+                if matched_vals:
+                    or_sql = " OR ".join(self._cat_eq_sql(col["name"], v) for v in dict.fromkeys(matched_vals))
+                    predicates.append(f"({or_sql})")
                     filtered_cols.add(col["name"])
-                    _consume(m.start(), m.end())
-                    break
+                    _consume(m_or.start(), m_or.end())
+                    continue
+            m_single = re.search(rf"\b(?:in|for|of|from|=|is)\s+({val_pat})\b", remaining, re.IGNORECASE)
+            if m_single:
+                predicates.append(self._cat_eq_sql(col["name"], m_single.group(1)))
+                filtered_cols.add(col["name"])
+                _consume(m_single.start(), m_single.end())
 
-        # 8. Strip leading "where" only when we already parsed at least one real predicate
-        if predicates:
-            remaining = re.sub(r"\bwhere\b", " ", remaining, flags=re.IGNORECASE)
-
-        # 9. Detect any leftover constraint keywords or ISO dates we could NOT parse faithfully
-        # Allow "between <colA> and <colB>" when the question is explicitly asking for correlation
+        # Allow "between <colA> and <colB>" when asking for correlation
         check_text = remaining
         if re.search(r"\b(correlat\w*|relationships?)\b", question, re.IGNORECASE):
             check_text = re.sub(
-                r"\bbetween\s+[a-z0-9_]+\s+and\s+[a-z0-9_]+\b",
-                " ",
-                check_text,
-                flags=re.IGNORECASE,
+                r"\bbetween\s+[a-z0-9_]+\s+and\s+[a-z0-9_]+\b", " ", check_text, flags=re.IGNORECASE
             )
-        for m in _UNHANDLED_CONSTRAINT_RE.finditer(check_text):
-            token = m.group(0).strip()
-            unparsed.append(f"Unparsed filter/constraint: '{token}'")
 
-        return predicates, filtered_cols, unparsed, remaining
+        # Strip 'where' if we parsed at least one real predicate
+        if predicates:
+            check_text = re.sub(r"\bwhere\b", " ", check_text, flags=re.IGNORECASE)
+
+        for m in _UNHANDLED_CONSTRAINT_RE.finditer(check_text):
+            unparsed.append(f"Unparsed filter/constraint: '{m.group(0).strip()}'")
+
+        return predicates, filtered_cols, unparsed, check_text
+
+    def _find_unknown_tokens(self, residual_text: str, schema: list[dict[str, Any]]) -> list[str]:
+        """Detect meaningful domain words the planner did NOT understand so it refuses honestly."""
+        known_words = set(_ALLOWED_RESIDUAL_TOKENS)
+        for col in schema:
+            name = col["name"].lower()
+            known_words.add(name)
+            known_words.update(p for p in name.split("_") if p)
+            raw = str(col.get("raw_name", "")).lower()
+            known_words.update(re.findall(r"[a-z0-9_]+", raw))
+        # Allow bare integers used for top-N
+        tokens = re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", residual_text.lower())
+        unknown: list[str] = []
+        for tok in tokens:
+            if tok not in known_words and len(tok) >= 2:
+                unknown.append(tok)
+        return list(dict.fromkeys(unknown))
 
     def _cannot_answer(self, reason: str, schema: list[dict[str, Any]]) -> LLMResponse:
         num_cols = self._by_type(schema, "numeric")
@@ -306,6 +455,7 @@ class LocalAnalyticalPlanner(LLMProvider):
         suggestions: list[str] = []
         if num_cols and cat_cols:
             suggestions.append(f"Total {num_cols[0]['name']} by {cat_cols[0]['name']}")
+            suggestions.append(f"Percentage of {num_cols[0]['name']} by {cat_cols[0]['name']}")
         if num_cols:
             suggestions.append(f"Average {num_cols[0]['name']} where {num_cols[0]['name']} > 0")
         suggestions.append("How many rows are in this dataset?")
@@ -317,7 +467,7 @@ class LocalAnalyticalPlanner(LLMProvider):
                     arguments={
                         "question": (
                             f"I cannot reliably answer this question with the built-in local planner: {reason} "
-                            "To avoid giving you an answer to a different question, please rephrase using exact column names "
+                            "To avoid silently answering a different question, please rephrase using exact column names "
                             "or configure an external LLM provider (openai, anthropic, or ollama)."
                         ),
                         "options": suggestions[:4],
@@ -352,14 +502,19 @@ class LocalAnalyticalPlanner(LLMProvider):
             )
 
         if feedback:
-            return self._cannot_answer(
-                f"the previous query failed execution ({feedback[:180]}).", schema
-            )
+            return self._cannot_answer(f"the previous query failed execution ({feedback[:180]}).", schema)
 
-        # Parse filters / dates / thresholds FIRST so we NEVER drop them
-        predicates, filtered_cols, unparsed_constraints, _remaining = self._extract_filters(q, schema)
+        # Parse filters FIRST so we never drop them
+        predicates, filtered_cols, unparsed_constraints, residual_text = self._extract_filters(q, schema)
         if unparsed_constraints:
             return self._cannot_answer(unparsed_constraints[0], schema)
+
+        # Refuse if ANY meaningful domain word in the question was not understood!
+        unknown_tokens = self._find_unknown_tokens(residual_text, schema)
+        if unknown_tokens:
+            return self._cannot_answer(
+                f"unrecognized term(s): {', '.join(unknown_tokens[:5])}.", schema
+            )
 
         where_sql = f" WHERE {' AND '.join(predicates)}" if predicates else ""
         and_sql = f" AND {' AND '.join(predicates)}" if predicates else ""
@@ -368,6 +523,7 @@ class LocalAnalyticalPlanner(LLMProvider):
         numeric_cols = self._by_type(schema, "numeric")
         cat_cols = self._by_type(schema, "categorical", "boolean")
         dt_cols = self._by_type(schema, "datetime")
+        non_filter_matched = [c for c in matched if c["name"] not in filtered_cols]
 
         # 1. Ambiguous vague questions -> request clarification
         ambiguous_triggers = (
@@ -396,9 +552,7 @@ class LocalAnalyticalPlanner(LLMProvider):
                     ToolCall(
                         name="request_clarification",
                         arguments={
-                            "question": (
-                                "Your question is a bit broad. Which specific metric or breakdown would you like me to calculate?"
-                            ),
+                            "question": "Your question is a bit broad. Which specific metric or breakdown would you like me to calculate?",
                             "options": (options or ["How many rows are in this dataset?"])[:4],
                         },
                     )
@@ -406,7 +560,6 @@ class LocalAnalyticalPlanner(LLMProvider):
             )
 
         # 2. Ambiguous metric-only ask when multiple numeric columns exist
-        non_filter_matched = [c for c in matched if c["name"] not in filtered_cols]
         if (
             re.search(r"\b(average|avg|mean|sum|total|median|min|max|minimum|maximum)\b", ql)
             and self._pick_primary_metric(q, non_filter_matched, numeric_cols) is None
@@ -428,16 +581,92 @@ class LocalAnalyticalPlanner(LLMProvider):
                 ],
             )
 
-        # 3. Row count (with filters applied!)
-        if re.search(r"\b(how many rows|row count|total rows|number of records|dataset size|how many orders|how many records)\b", ql):
+        # 3. Lowest / highest / best / worst / peak MONTH
+        if re.search(r"\b(lowest|highest|best|worst|peak|smallest|largest)\s+month\b", ql) and dt_cols:
+            dt_col = dt_cols[0]["name"]
+            metric = self._pick_primary_metric(q, non_filter_matched, numeric_cols) or (numeric_cols[0] if numeric_cols else None)
+            order_dir = "ASC" if re.search(r"\b(lowest|worst|smallest|min|minimum)\b", ql) else "DESC"
+            if metric:
+                sql = (
+                    f"SELECT DATE_TRUNC('month', CAST({_q(dt_col)} AS TIMESTAMP)) AS period, "
+                    f"ROUND(SUM(CAST({_q(metric['name'])} AS DOUBLE)), 2) AS total_{metric['name']}, "
+                    f"COUNT(*) AS record_count "
+                    f"FROM data WHERE {_q(dt_col)} IS NOT NULL{and_sql} "
+                    f"GROUP BY 1 ORDER BY 2 {order_dir} NULLS LAST LIMIT 1"
+                )
+            else:
+                sql = (
+                    f"SELECT DATE_TRUNC('month', CAST({_q(dt_col)} AS TIMESTAMP)) AS period, "
+                    f"COUNT(*) AS record_count "
+                    f"FROM data WHERE {_q(dt_col)} IS NOT NULL{and_sql} "
+                    f"GROUP BY 1 ORDER BY 2 {order_dir} LIMIT 1"
+                )
+            return LLMResponse(
+                provider=self.name,
+                tool_calls=[ToolCall(name="run_sql", arguments={"plan": f"Find {order_dir.lower()} month with applied filters.", "sql": sql})],
+            )
+
+        # 4. Percentage / share queries
+        if re.search(r"\b(percent|percentage|pct|share|proportion)\b", ql):
+            metric = self._pick_primary_metric(q, non_filter_matched, numeric_cols)
+            group_dim = self._pick_dimension_for_grouping(q, schema, filtered_cols)
+            if group_dim is not None:
+                if metric:
+                    sql = (
+                        f"WITH grp AS ("
+                        f"SELECT TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
+                        f"SUM(CAST({_q(metric['name'])} AS DOUBLE)) AS val "
+                        f"FROM data{where_sql} GROUP BY 1"
+                        f") SELECT {_q(group_dim['name'])}, ROUND(val, 2) AS total_{metric['name']}, "
+                        f"ROUND(100.0 * val / NULLIF(SUM(val) OVER (), 0), 2) AS pct_share "
+                        f"FROM grp ORDER BY pct_share DESC NULLS LAST"
+                    )
+                else:
+                    sql = (
+                        f"WITH grp AS ("
+                        f"SELECT TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
+                        f"COUNT(*) AS val FROM data{where_sql} GROUP BY 1"
+                        f") SELECT {_q(group_dim['name'])}, val AS record_count, "
+                        f"ROUND(100.0 * val / NULLIF(SUM(val) OVER (), 0), 2) AS pct_share "
+                        f"FROM grp ORDER BY pct_share DESC"
+                    )
+                return LLMResponse(
+                    provider=self.name,
+                    tool_calls=[ToolCall(name="run_sql", arguments={"plan": f"Compute percentage share by '{group_dim['name']}'.", "sql": sql})],
+                )
+            if predicates:
+                cond = " AND ".join(predicates)
+                if metric:
+                    sql = (
+                        f"SELECT ROUND(SUM(CASE WHEN {cond} THEN CAST({_q(metric['name'])} AS DOUBLE) ELSE 0 END), 2) AS matching_{metric['name']}, "
+                        f"ROUND(SUM(CAST({_q(metric['name'])} AS DOUBLE)), 2) AS total_{metric['name']}, "
+                        f"ROUND(100.0 * SUM(CASE WHEN {cond} THEN CAST({_q(metric['name'])} AS DOUBLE) ELSE 0 END) / "
+                        f"NULLIF(SUM(CAST({_q(metric['name'])} AS DOUBLE)), 0), 2) AS pct_share "
+                        f"FROM data"
+                    )
+                else:
+                    sql = (
+                        f"SELECT SUM(CASE WHEN {cond} THEN 1 ELSE 0 END) AS matching_rows, "
+                        f"COUNT(*) AS total_rows, "
+                        f"ROUND(100.0 * SUM(CASE WHEN {cond} THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS pct_share "
+                        f"FROM data"
+                    )
+                return LLMResponse(
+                    provider=self.name,
+                    tool_calls=[ToolCall(name="run_sql", arguments={"plan": "Compute filtered percentage of total.", "sql": sql})],
+                )
+            return self._cannot_answer("specify either a category to group by or a filter condition for percentage.", schema)
+
+        # 5. Row count
+        if re.search(r"\b(how many rows|row count|total rows|number of records|dataset size|how many orders|how many records|how many)\b", ql):
             sql = f"SELECT COUNT(*) AS total_rows, {len(schema)} AS total_columns FROM data{where_sql}"
             return LLMResponse(
                 provider=self.name,
                 tool_calls=[ToolCall(name="run_sql", arguments={"plan": "Count matching rows in dataset.", "sql": sql})],
             )
 
-        # 4. Missing / null counts
-        if re.search(r"\b(missing|null|empty|na\b)\b", ql):
+        # 6. Missing / null counts
+        if re.search(r"\b(missing|null|nulls|empty|na\b)\b", ql):
             parts = [
                 f"SUM(CASE WHEN {_q(c['name'])} IS NULL THEN 1 ELSE 0 END) AS {_q(c['name'] + '_nulls')}"
                 for c in schema[:25]
@@ -448,8 +677,8 @@ class LocalAnalyticalPlanner(LLMProvider):
                 tool_calls=[ToolCall(name="run_sql", arguments={"plan": "Count missing (NULL) values per column.", "sql": sql})],
             )
 
-        # 5. Correlation (rejects if filters requested because Python snippet here is unfiltered unless applied)
-        if re.search(r"\b(correlat\w*|relationships?|depend\w*|associated)\b", ql) and len(numeric_cols) >= 2:
+        # 7. Correlation
+        if re.search(r"\b(correlat\w*|relationships?)\b", ql) and len(numeric_cols) >= 2:
             if predicates:
                 return self._cannot_answer("filtered correlations require an external LLM provider.", schema)
             m_nums = [c for c in matched if c.get("inferred_type") == "numeric"]
@@ -469,27 +698,17 @@ class LocalAnalyticalPlanner(LLMProvider):
             )
             return LLMResponse(
                 provider=self.name,
-                tool_calls=[
-                    ToolCall(
-                        name="run_python",
-                        arguments={"plan": f"Compute Pearson correlation across {', '.join(target_cols)}.", "code": py_code},
-                    )
-                ],
+                tool_calls=[ToolCall(name="run_python", arguments={"plan": f"Compute Pearson correlation across {', '.join(target_cols)}.", "code": py_code})],
             )
 
-        # 6. Summary / overview (only when no specific filters/columns)
+        # 8. Summary / overview
         if re.search(r"\b(summary|overview|describe|profile|statistics|stats)\b", ql) and not matched and not predicates:
             return LLMResponse(
                 provider=self.name,
-                tool_calls=[
-                    ToolCall(
-                        name="run_sql",
-                        arguments={"plan": "Compute descriptive summary statistics via DuckDB SUMMARIZE.", "sql": "SUMMARIZE SELECT * FROM data"},
-                    )
-                ],
+                tool_calls=[ToolCall(name="run_sql", arguments={"plan": "Compute descriptive summary statistics via DuckDB SUMMARIZE.", "sql": "SUMMARIZE SELECT * FROM data"})],
             )
 
-        # 7. Trend / over time (with filters applied!)
+        # 9. Trend / over time
         if re.search(r"\b(trend|over time|monthly|daily|yearly|quarterly|weekly|growth|timeline)\b", ql) and dt_cols:
             dt_col = next((c for c in matched if c.get("inferred_type") == "datetime"), dt_cols[0])
             metric = self._pick_primary_metric(q, non_filter_matched, numeric_cols) or (numeric_cols[0] if numeric_cols else None)
@@ -524,7 +743,7 @@ class LocalAnalyticalPlanner(LLMProvider):
                 tool_calls=[ToolCall(name="run_sql", arguments={"plan": f"Compute {grain}ly trend with applied filters.", "sql": sql})],
             )
 
-        # 8. Outlier / anomaly detection
+        # 10. Outlier / anomaly detection
         if re.search(r"\b(outliers?|anomal\w*|unusual|spikes?|extremes?)\b", ql) and numeric_cols:
             if predicates:
                 return self._cannot_answer("filtered anomaly detection requires an external LLM provider.", schema)
@@ -546,7 +765,7 @@ class LocalAnalyticalPlanner(LLMProvider):
                 tool_calls=[ToolCall(name="run_python", arguments={"plan": f"Detect IQR outliers in '{col_name}'.", "code": py_code})],
             )
 
-        # 9. Grouped breakdown / top-N / bottom-N (only when metric & grouping match question!)
+        # 11. Grouped breakdown / top-N / bottom-N
         metric = self._pick_primary_metric(q, non_filter_matched, numeric_cols)
         group_dim = self._pick_dimension_for_grouping(q, schema, filtered_cols)
 
@@ -559,7 +778,7 @@ class LocalAnalyticalPlanner(LLMProvider):
             agg_fn, agg_label = "MAX", "max"
         elif re.search(r"\b(min|minimum|lowest|smallest)\b", ql):
             agg_fn, agg_label = "MIN", "min"
-        elif re.search(r"\b(count|frequency|distribution|how many)\b", ql) and not re.search(
+        elif re.search(r"\b(count|frequency|distribution)\b", ql) and not re.search(
             r"\b(revenue|sales|profit|amount|total|sum)\b", ql
         ):
             agg_fn, agg_label = "COUNT", "count"
@@ -571,27 +790,23 @@ class LocalAnalyticalPlanner(LLMProvider):
             eff_metric = metric or (numeric_cols[0] if numeric_cols and agg_fn != "COUNT" else None)
             if eff_metric and agg_fn != "COUNT":
                 sql = (
-                    f"SELECT {_q(group_dim['name'])}, "
+                    f"SELECT TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
                     f"ROUND({agg_fn}(CAST({_q(eff_metric['name'])} AS DOUBLE)), 2) AS {agg_label}_{eff_metric['name']}, "
                     f"COUNT(*) AS record_count "
                     f"FROM data{where_sql} GROUP BY 1 ORDER BY 2 {order_dir} NULLS LAST LIMIT {top_n}"
                 )
             else:
                 sql = (
-                    f"SELECT {_q(group_dim['name'])}, COUNT(*) AS record_count "
+                    f"SELECT TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
+                    f"COUNT(*) AS record_count "
                     f"FROM data{where_sql} GROUP BY 1 ORDER BY 2 {order_dir} LIMIT {top_n}"
                 )
             return LLMResponse(
                 provider=self.name,
-                tool_calls=[
-                    ToolCall(
-                        name="run_sql",
-                        arguments={"plan": f"Group by '{group_dim['name']}' with applied filters.", "sql": sql},
-                    )
-                ],
+                tool_calls=[ToolCall(name="run_sql", arguments={"plan": f"Group by '{group_dim['name']}' with applied filters.", "sql": sql})],
             )
 
-        # 10. Filtered or single-metric aggregate query
+        # 12. Filtered or single-metric aggregate query
         if metric and (
             predicates
             or re.search(r"\b(total|sum|average|avg|mean|median|min|max|highest|lowest|what is)\b", ql)
@@ -607,25 +822,17 @@ class LocalAnalyticalPlanner(LLMProvider):
             )
             return LLMResponse(
                 provider=self.name,
-                tool_calls=[
-                    ToolCall(
-                        name="run_sql",
-                        arguments={"plan": f"Compute exact aggregate statistics for '{metric['name']}' with filters.", "sql": sql},
-                    )
-                ],
+                tool_calls=[ToolCall(name="run_sql", arguments={"plan": f"Compute exact aggregate statistics for '{metric['name']}' with filters.", "sql": sql})],
             )
 
-        # 11. Filtered row listing ("show rows where ...")
+        # 13. Filtered row listing
         if predicates:
             sql = f"SELECT * FROM data{where_sql} LIMIT {top_n}"
             return LLMResponse(
                 provider=self.name,
-                tool_calls=[
-                    ToolCall(name="run_sql", arguments={"plan": "Return rows matching exact filters.", "sql": sql})
-                ],
+                tool_calls=[ToolCall(name="run_sql", arguments={"plan": "Return rows matching exact filters.", "sql": sql})],
             )
 
-        # NEVER silently answer a different question!
         return self._cannot_answer(
             "I could not map your request to an exact column, metric, or filter.", schema
         )

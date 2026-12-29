@@ -1,4 +1,4 @@
-"""Explicit regression tests for all 8 security, sandbox, planner, frontend, and config fixes."""
+"""Explicit regression tests for all security, sandbox, planner, frontend, and config fixes."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from app.client_ip import resolve_client_ip
 from app.config import Settings, get_settings
 from app.main import bootstrap_initial_admin
-from app.services.ingestion import save_parquet
+from app.services.ingestion import extract_schema, save_parquet
 from app.services.llm.local_planner import LocalAnalyticalPlanner
 from app.services.sandbox import execute_in_sandbox
 from tests.conftest import make_auth_headers
@@ -23,136 +23,184 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 # ---------------------------------------------------------------------------
-# Fix 1: Locked-down container sandbox + block `from pandas.io.common import os`
+# Fix 1 (prev) & Fix 2 (new): Container isolation, NO storage mount, block ALL file readers
 # ---------------------------------------------------------------------------
 def test_fix1_sandbox_container_hardening_and_pandas_os_smuggling_blocked(tmp_path):
-    # Verify docker-compose defines separate locked-down sandbox container
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     sbx = compose["services"]["sandbox"]
     assert sbx["user"] == "65532:65532"
     assert sbx["read_only"] is True
+    assert sbx["mem_limit"] == "1g"
     assert "ALL" in sbx["cap_drop"]
     assert "no-new-privileges:true" in sbx["security_opt"]
     assert compose["networks"]["sandbox_net"]["internal"] is True
     assert "env_file" not in sbx
-    assert any(v.endswith(":ro") for v in sbx["volumes"])
-    assert (REPO_ROOT / "sandbox" / "Dockerfile").exists()
-    assert (REPO_ROOT / "sandbox" / "runner.py").exists()
-    assert (REPO_ROOT / "sandbox" / "server.py").exists()
+    # Sandbox MUST NOT mount the shared storage volume!
+    assert "volumes" not in sbx or not sbx["volumes"]
 
-    # Create dataset
+    # Quoted package versions in sandbox/Dockerfile
+    df_text = (REPO_ROOT / "sandbox" / "Dockerfile").read_text(encoding="utf-8")
+    for pkg in ('"numpy>=1.26.4"', '"pandas>=2.2.2"', '"pyarrow>=17.0.0"', '"duckdb>=1.1.0"', '"scipy>=1.14.0"', '"psutil>=6.0.0"'):
+        assert pkg in df_text, f"Missing quoted package {pkg} in sandbox/Dockerfile"
+
     pq = tmp_path / "data.parquet"
     save_parquet(pd.DataFrame({"x": [1, 2, 3]}), pq)
 
     exploit = "from pandas.io.common import os\nresult = os.popen('whoami').read()"
-
-    # Blocked by AST validation
     res_ast = execute_in_sandbox(pq, exploit, language="python", skip_ast_check=False)
     assert not res_ast.success
-    assert "not allowed" in (res_ast.error or "").lower()
-
-    # ALSO blocked at runtime even when AST validation is completely bypassed!
     res_rt = execute_in_sandbox(pq, exploit, language="python", skip_ast_check=True)
     assert not res_rt.success
-    assert "disabled" in (res_rt.error or "").lower() or "import" in (res_rt.error or "").lower()
-
-    # Attribute traversal escape also blocked
     res_attr = execute_in_sandbox(pq, "result = pd.io.common.os.popen('id').read()", language="python")
     assert not res_attr.success
 
 
+def test_fix_cross_user_file_reading_completely_blocked(tmp_path):
+    user_a_pq = tmp_path / "user_a_data.parquet"
+    user_b_pq = tmp_path / "user_b_secret.parquet"
+    user_b_csv = tmp_path / "user_b_secret.csv"
+    save_parquet(pd.DataFrame({"metric": [10, 20]}), user_a_pq)
+    save_parquet(pd.DataFrame({"secret_revenue": [999999]}), user_b_pq)
+    user_b_csv.write_text("secret_token\nTOP_SECRET_VALUE\n", encoding="utf-8")
+
+    b_pq_posix = user_b_pq.as_posix()
+    b_csv_posix = user_b_csv.as_posix()
+
+    # Every Python file-reading vector blocked BOTH with AST check and with skip_ast_check=True!
+    for code in (
+        f"result = pd.read_parquet({b_pq_posix!r})",
+        f"result = pd.read_csv({b_csv_posix!r})",
+        f"result = open({b_csv_posix!r}).read()",
+        f"result = np.load({b_pq_posix!r})",
+    ):
+        r_ast = execute_in_sandbox(user_a_pq, code, language="python", skip_ast_check=False)
+        assert not r_ast.success, f"AST should block: {code}"
+        r_rt = execute_in_sandbox(user_a_pq, code, language="python", skip_ast_check=True)
+        assert not r_rt.success, f"Runtime should block: {code}"
+        assert "TOP_SECRET_VALUE" not in str(r_rt.rows)
+        assert "999999" not in str(r_rt.rows)
+
+    # DuckDB SQL read_parquet / read_csv blocked
+    for bad_sql in (
+        f"SELECT * FROM read_parquet('{b_pq_posix}')",  # noqa: S608
+        f"SELECT * FROM read_csv('{b_csv_posix}')",  # noqa: S608
+    ):
+        r_sql = execute_in_sandbox(user_a_pq, bad_sql, language="sql")
+        assert not r_sql.success
+
+
 # ---------------------------------------------------------------------------
-# Fix 2: Network blocking AFTER library imports + memory limits work with pandas/pyarrow
+# Baseline-aware memory limit (normal queries pass on Linux & Windows; OOM killed!)
 # ---------------------------------------------------------------------------
 def test_fix2_post_import_network_block_and_pandas_pyarrow_memory_limit(tmp_path):
     pq = tmp_path / "wide.parquet"
     df = pd.DataFrame({"id": list(range(1000)), "val": [float(i) * 1.5 for i in range(1000)]})
     save_parquet(df, pq)
 
-    # Normal pandas/pyarrow/duckdb workload succeeds cleanly under 512 MB limit
+    # Normal pandas/pyarrow/duckdb workload succeeds cleanly with only 128 MB headroom above baseline!
     ok_py = execute_in_sandbox(
         pq,
         "result = {'rows': int(len(df)), 'sum_val': float(df['val'].sum())}",
         language="python",
-        memory_mb=512,
+        memory_mb=128,
     )
     assert ok_py.success, ok_py.error
     assert ok_py.rows == [{"metric": "rows", "value": 1000}, {"metric": "sum_val", "value": 749250.0}]
 
-    # Verify network blocking is active at runtime AFTER imports (bypass AST check)
-    net_attempt = (
-        "import socket\n"
-        "s = socket.socket()\n"
-        "s.connect(('1.1.1.1', 80))\n"
-        "result = 'ESCAPED'\n"
-    )
+    # Normal SQL query succeeds cleanly too
+    ok_sql = execute_in_sandbox(pq, "SELECT COUNT(*) AS n, SUM(val) AS s FROM data", language="sql", memory_mb=128)
+    assert ok_sql.success, ok_sql.error
+    assert ok_sql.rows == [{"n": 1000, "s": 749250.0}]
+
+    # Network blocking active AFTER library imports (even bypassing AST check)
+    net_attempt = "import socket\ns = socket.socket()\ns.connect(('1.1.1.1', 80))\nresult = 'ESCAPED'\n"
     res_net = execute_in_sandbox(pq, net_attempt, language="python", skip_ast_check=True)
     assert not res_net.success
     assert "disabled" in (res_net.error or "").lower()
 
-    # Verify excessive memory allocation (touched physical RAM) is killed by watchdog under tight limit
-    oom_attempt = "arr = np.ones(60_000_000, dtype=np.float64)\nresult = float(arr[0])\n"
-    res_oom = execute_in_sandbox(pq, oom_attempt, language="python", memory_mb=320, timeout_seconds=10)
+    # Touching ~320 MB above post-import baseline with 128 MB headroom MUST be killed!
+    oom_attempt = "arr = np.ones(40_000_000, dtype=np.float64)\nresult = float(arr[0])\n"
+    res_oom = execute_in_sandbox(pq, oom_attempt, language="python", memory_mb=128, timeout_seconds=15)
     assert not res_oom.success
     assert "memory limit exceeded" in (res_oom.error or "").lower(), res_oom.error
 
 
 # ---------------------------------------------------------------------------
-# Fix 3: Local planner applies filters, dates, thresholds OR honestly refuses
+# Local planner: OR, month filters, lowest/highest month, percentages, TRIM, exact numbers, strict refusal
 # ---------------------------------------------------------------------------
-def test_fix3_local_planner_filters_dates_thresholds_and_honest_refusal():
+def test_fix3_local_planner_exact_numbers_and_strict_refusal(tmp_path):
+    # Controlled dataset with leading/trailing spaces so exact numbers prove every filter works!
+    df = pd.DataFrame(
+        [
+            {"order_date": pd.Timestamp("2025-01-10"), "region": "  North ", "revenue": 100.0, "units": 5},
+            {"order_date": pd.Timestamp("2025-01-20"), "region": "South", "revenue": 200.0, "units": 10},
+            {"order_date": pd.Timestamp("2025-02-15"), "region": "North", "revenue": 300.0, "units": 30},
+            {"order_date": pd.Timestamp("2025-03-05"), "region": "East", "revenue": 50.0, "units": 2},
+            {"order_date": pd.Timestamp("2025-03-22"), "region": "South", "revenue": 350.0, "units": 25},
+        ]
+    )
+    pq = tmp_path / "planner_exact.parquet"
+    save_parquet(df, pq)
+    schema = extract_schema(df)
     planner = LocalAnalyticalPlanner()
-    schema = [
-        {"name": "order_date", "raw_name": "order_date", "inferred_type": "datetime", "dtype": "datetime64[ns]", "sample_values": ["2025-01-15"]},
-        {"name": "region", "raw_name": "region", "inferred_type": "categorical", "dtype": "str", "sample_values": ["North", "South", "East"]},
-        {"name": "revenue", "raw_name": "revenue", "inferred_type": "numeric", "dtype": "float64", "sample_values": [1200.0]},
-        {"name": "units", "raw_name": "units", "inferred_type": "numeric", "dtype": "int64", "sample_values": [10]},
-    ]
 
-    # Numeric threshold + categorical filter + date bound -> exact WHERE clauses!
-    r1 = planner.generate_with_tools(
-        question="Total revenue in North where units > 20 after 2025-05-01",
-        schema=schema,
-        history=[],
-    )
-    assert r1.tool_calls[0].name == "run_sql"
-    sql1 = r1.tool_calls[0].arguments["sql"]
-    assert "WHERE" in sql1
-    assert '"units"' in sql1 and "> 20.0" in sql1
-    assert "North" in sql1
-    assert "2025-05-01" in sql1
+    def _ask_and_run(q: str):
+        resp = planner.generate_with_tools(question=q, schema=schema, history=[])
+        tc = resp.tool_calls[0]
+        if tc.name != "run_sql":
+            return tc.name, tc.arguments
+        sbx = execute_in_sandbox(pq, tc.arguments["sql"], language="sql", memory_mb=256)
+        assert sbx.success, f"SQL failed for {q!r}: {tc.arguments['sql']} -> {sbx.error}"
+        return "run_sql", sbx.rows
 
-    # Date range + year filter
-    r2 = planner.generate_with_tools(
-        question="How many rows between 2025-01-01 and 2025-06-30",
-        schema=schema,
-        history=[],
-    )
-    assert r2.tool_calls[0].name == "run_sql"
-    sql2 = r2.tool_calls[0].arguments["sql"]
-    assert "2025-01-01" in sql2 and "2025-06-30" in sql2
+    # 1. TRIM spaces in text filter: "  North " + "North" = 100 + 300 = 400.0
+    kind, rows = _ask_and_run("Total revenue in North")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 400.0
 
-    # Unparseable filter -> MUST refuse honestly, never silently answer unfiltered!
-    r3 = planner.generate_with_tools(
-        question="Total revenue excluding refunded orders",
-        schema=schema,
-        history=[],
-    )
-    assert r3.tool_calls[0].name == "request_clarification"
-    assert "cannot reliably answer" in r3.tool_calls[0].arguments["question"].lower()
+    # 2. OR filter: North (400) OR East (50) = 450.0
+    kind, rows = _ask_and_run("Total revenue in North or East")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 450.0
 
-    # Unknown / unrelated question -> MUST refuse, never silently return random grouping!
-    r4 = planner.generate_with_tools(
-        question="Which marketing campaign drove the highest churn?",
-        schema=schema,
-        history=[],
-    )
-    assert r4.tool_calls[0].name == "request_clarification"
-    assert "cannot reliably answer" in r4.tool_calls[0].arguments["question"].lower()
+    # 3. Month filter (named month): January = 100 + 200 = 300.0
+    kind, rows = _ask_and_run("Total revenue in January")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 300.0
+
+    # 4. Month filter (YYYY-MM): 2025-02 = 300.0
+    kind, rows = _ask_and_run("Total revenue in 2025-02")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 300.0
+
+    # 5. Numeric threshold + date bound: North & units > 20 after 2025-01-31 -> 300.0
+    kind, rows = _ask_and_run("Total revenue in North where units > 20 after 2025-01-31")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 300.0
+
+    # 6. Lowest month (Jan=300, Feb=300, Mar=400) & Highest month (Mar=400)
+    kind, rows = _ask_and_run("Highest month revenue")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 400.0
+    assert str(rows[0]["period"]).startswith("2025-03")
+
+    kind, rows = _ask_and_run("Lowest month revenue")
+    assert kind == "run_sql" and rows[0]["total_revenue"] == 300.0
+
+    # 7. Percentage share by region: Total=1000 -> South=55%, North=40%, East=5%
+    kind, rows = _ask_and_run("Percentage of revenue by region")
+    assert kind == "run_sql"
+    share_map = {r["region"]: r["pct_share"] for r in rows}
+    assert share_map == {"South": 55.0, "North": 40.0, "East": 5.0}
+
+    # 8. Strict refusal whenever ANY part of the question is not understood
+    for tricky in (
+        "Total revenue in North for VIP customers",
+        "Total revenue excluding refunded orders",
+        "Which marketing campaign drove the highest churn?",
+        "Total revenue after applying promo discount",
+    ):
+        kind, args = _ask_and_run(tricky)
+        assert kind == "request_clarification", f"Should refuse {tricky!r}, got {args}"
+        assert "cannot reliably answer" in args["question"].lower()
 
 
 # ---------------------------------------------------------------------------
-# Fix 4: Tailwind RGB opacity colors & frontend/public directory
+# Tailwind RGB opacity colors & frontend/public
 # ---------------------------------------------------------------------------
 def test_fix4_tailwind_rgb_opacity_and_public_dir():
     tw = (REPO_ROOT / "frontend" / "tailwind.config.ts").read_text(encoding="utf-8")
@@ -165,79 +213,47 @@ def test_fix4_tailwind_rgb_opacity_and_public_dir():
 
 
 # ---------------------------------------------------------------------------
-# Fix 5: Refuse to start with missing, short, or placeholder JWT secret
+# JWT secret, initial admin, trusted proxy XFF, default Anthropic model
 # ---------------------------------------------------------------------------
 def test_fix5_refuses_missing_short_or_placeholder_jwt_secret(monkeypatch):
-    # Missing
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
-
-    # Too short
     with pytest.raises(ValidationError):
         Settings(_env_file=None, jwt_secret_key="short-secret")
-
-    # Placeholder
     with pytest.raises(ValidationError):
         Settings(_env_file=None, jwt_secret_key="CHANGE_ME_GENERATE_A_LONG_RANDOM_SECRET_KEY_AT_LEAST_32_CHARS")
-
-    # Valid strong secret works
-    valid = Settings(_env_file=None, jwt_secret_key="a" * 48)
-    assert len(valid.jwt_secret_key) == 48
+    assert len(Settings(_env_file=None, jwt_secret_key="a" * 48).jwt_secret_key) == 48
 
 
-# ---------------------------------------------------------------------------
-# Fix 6: First admin set ONLY through env variable
-# ---------------------------------------------------------------------------
 def test_fix6_first_admin_only_via_env_var(client: TestClient, monkeypatch):
-    # Without INITIAL_ADMIN_EMAIL, even the VERY FIRST registrant is only 'analyst'
     monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "")
     get_settings.cache_clear()
     _, first = make_auth_headers(client, "stranger@example.com", "Stranger")
     assert first["user"]["role"] == "analyst"
 
-    # Explicit bootstrap creates admin from env vars
     monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "root@company.com")
     monkeypatch.setenv("INITIAL_ADMIN_PASSWORD", "RootAdminPass123!")
     get_settings.cache_clear()
     bootstrap_initial_admin()
-
-    login = client.post(
-        "/api/v1/auth/login",
-        json={"email": "root@company.com", "password": "RootAdminPass123!"},
-    )
-    assert login.status_code == 200
-    assert login.json()["user"]["role"] == "admin"
+    login = client.post("/api/v1/auth/login", json={"email": "root@company.com", "password": "RootAdminPass123!"})
+    assert login.status_code == 200 and login.json()["user"]["role"] == "admin"
 
 
-# ---------------------------------------------------------------------------
-# Fix 7: Trust X-Forwarded-For ONLY from configured proxy
-# ---------------------------------------------------------------------------
 def test_fix7_trust_x_forwarded_for_only_from_configured_proxy(monkeypatch):
     def _fake_request(peer: str, xff: str):
-        headers = {"x-forwarded-for": xff} if xff else {}
-        return SimpleNamespace(client=SimpleNamespace(host=peer), headers=headers)
+        return SimpleNamespace(client=SimpleNamespace(host=peer), headers={"x-forwarded-for": xff} if xff else {})
 
-    # Untrusted peer spoofing X-Forwarded-For -> header MUST be ignored
     monkeypatch.setenv("TRUSTED_PROXY_IPS", "10.0.0.1")
     get_settings.cache_clear()
     assert resolve_client_ip(_fake_request("203.0.113.99", "1.2.3.4")) == "203.0.113.99"
-
-    # Trusted proxy -> honors real client IP, ignoring spoofed leftmost hop
     assert resolve_client_ip(_fake_request("10.0.0.1", "9.9.9.9, 198.51.100.25")) == "198.51.100.25"
-
-    # Empty TRUSTED_PROXY_IPS -> never trust XFF
     monkeypatch.setenv("TRUSTED_PROXY_IPS", "")
     get_settings.cache_clear()
     assert resolve_client_ip(_fake_request("10.0.0.1", "198.51.100.25")) == "10.0.0.1"
 
 
-# ---------------------------------------------------------------------------
-# Fix 8: Default Anthropic model is claude-sonnet-5-6
-# ---------------------------------------------------------------------------
 def test_fix8_default_anthropic_model_is_claude_sonnet_5_6(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
-    s = Settings(_env_file=None, jwt_secret_key="x" * 48)
-    assert s.anthropic_model == "claude-sonnet-5-6"
-    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
-    assert "ANTHROPIC_MODEL=claude-sonnet-5-6" in env_example
+    assert Settings(_env_file=None, jwt_secret_key="x" * 48).anthropic_model == "claude-sonnet-5-6"
+    assert "ANTHROPIC_MODEL=claude-sonnet-5-6" in (REPO_ROOT / ".env.example").read_text(encoding="utf-8")

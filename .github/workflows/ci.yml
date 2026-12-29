@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Lint with Ruff
-        run: ruff check app tests
+        run: ruff check app tests ../sandbox
       - name: Run pytest with coverage
         run: pytest --cov=app --cov-report=term-missing
 
@@ -47,12 +47,109 @@ jobs:
         run: npm run build
 
   docker:
-    name: Docker Compose Validation
+    name: Docker Compose & Live Sandbox Verification
     runs-on: ubuntu-latest
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
-      - name: Copy .env.example
-        run: cp .env.example .env
+      - name: Generate .env with strong ephemeral secrets
+        run: |
+          cp .env.example .env
+          JWT_SECRET=$(python3 -c "import secrets; print(secrets.token_urlsafe(48))")
+          DB_PASS=$(python3 -c "import secrets; print(secrets.token_urlsafe(24))")
+          sed -i "s|^JWT_SECRET_KEY=.*|JWT_SECRET_KEY=${JWT_SECRET}|" .env
+          sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${DB_PASS}|" .env
       - name: Validate docker-compose config
         run: docker compose config -q
+      - name: Bring up postgres, redis, sandbox, and backend
+        run: |
+          docker compose up -d --build postgres redis sandbox backend
+          for i in $(seq 1 40); do
+            STATUS=$(docker compose ps sandbox --format '{{.Health}}' 2>/dev/null || echo "")
+            BSTATUS=$(docker compose ps backend --format '{{.Health}}' 2>/dev/null || echo "")
+            if [ "$STATUS" = "healthy" ] && [ "$BSTATUS" = "healthy" ]; then
+              echo "sandbox and backend are healthy!"
+              break
+            fi
+            echo "Waiting for healthchecks ($i/40): sandbox=$STATUS backend=$BSTATUS"
+            sleep 3
+          done
+          docker compose ps
+      - name: Execute SQL and Python queries through sandbox container & verify isolation
+        run: |
+          docker compose exec -T sandbox python -c "import os; assert os.getuid() == 65532, os.getuid(); assert not os.path.exists('/storage'), '/storage should not be mounted'"
+          docker compose exec -T backend python - <<'PY'
+          import base64, io, httpx, pandas as pd
+
+          # Create a tiny in-memory dataset for the request
+          df = pd.DataFrame({"region": ["North", "South", "North"], "revenue": [100.0, 250.0, 150.0]})
+          buf = io.BytesIO()
+          df.to_parquet(buf, index=False)
+          pq_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+          with httpx.Client(timeout=20.0) as client:
+              # 1. Health check confirms non-root UID 65532
+              h = client.get("http://sandbox:9000/health")
+              assert h.status_code == 200 and h.json()["uid"] == 65532, h.text
+              print("HEALTH:", h.json())
+
+              # 2. Execute SQL query through sandbox container
+              r_sql = client.post("http://sandbox:9000/execute", json={
+                  "parquet_b64": pq_b64,
+                  "language": "sql",
+                  "code": "SELECT SUM(revenue) AS total_rev FROM data WHERE region = 'North'",
+                  "memory_mb": 512,
+                  "timeout_s": 15,
+                  "max_rows": 100,
+              })
+              assert r_sql.status_code == 200, r_sql.text
+              sql_data = r_sql.json()
+              assert sql_data["success"] is True and sql_data["rows"][0]["total_rev"] == 250.0, sql_data
+              print("SQL OK:", sql_data["rows"])
+
+              # 3. Execute Python query through sandbox container
+              r_py = client.post("http://sandbox:9000/execute", json={
+                  "parquet_b64": pq_b64,
+                  "language": "python",
+                  "code": "result = {'mean_rev': round(float(df['revenue'].mean()), 2), 'rows': int(len(df))}",
+                  "memory_mb": 512,
+                  "timeout_s": 15,
+                  "max_rows": 100,
+              })
+              assert r_py.status_code == 200, r_py.text
+              py_data = r_py.json()
+              assert py_data["success"] is True and py_data["rows"] == [
+                  {"metric": "mean_rev", "value": 166.67},
+                  {"metric": "rows", "value": 3},
+              ], py_data
+              print("PYTHON OK:", py_data["rows"])
+
+              # 4. Verify reading another file via pd.read_parquet is BLOCKED inside container
+              r_blk = client.post("http://sandbox:9000/execute", json={
+                  "parquet_b64": pq_b64,
+                  "language": "python",
+                  "code": "result = pd.read_parquet('/etc/passwd')",
+                  "memory_mb": 512,
+                  "timeout_s": 10,
+                  "max_rows": 10,
+              })
+              assert r_blk.status_code == 422 and r_blk.json()["success"] is False, r_blk.text
+              print("FILE READ BLOCKED:", r_blk.json()["error"])
+
+              # 5. Verify pandas.io.common.os smuggling is BLOCKED inside container
+              r_os = client.post("http://sandbox:9000/execute", json={
+                  "parquet_b64": pq_b64,
+                  "language": "python",
+                  "code": "from pandas.io.common import os\nresult = os.popen('id').read()",
+                  "memory_mb": 512,
+                  "timeout_s": 10,
+                  "max_rows": 10,
+              })
+              assert r_os.status_code == 422 and r_os.json()["success"] is False, r_os.text
+              print("OS SMUGGLING BLOCKED:", r_os.json()["error"])
+          PY
+      - name: Tear down compose stack
+        if: always()
+        run: |
+          docker compose logs --no-color sandbox backend || true
+          docker compose down -v

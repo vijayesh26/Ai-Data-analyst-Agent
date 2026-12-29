@@ -1,19 +1,25 @@
 """Minimal isolated sandbox runner script (executed as unprivileged user UID 65532).
 
-Ordering guarantee:
-1. Heavy C-extension libraries (numpy, pandas, pyarrow, duckdb) are imported FIRST and
-   the read-only parquet file is loaded into memory cleanly.
-2. ONLY AFTER imports complete:
-   - Network access is disabled (socket, create_connection, getaddrinfo, urllib, http.client)
-   - Process-spawning & file-write APIs (subprocess, os.system, os.popen, builtins.open) are blocked
-   - POSIX CPU and data-segment limits are applied (RLIMIT_DATA, never pre-import RLIMIT_AS
-     which breaks pandas/pyarrow/OpenBLAS virtual memory mappings)
-3. User/LLM code runs in a restricted namespace with hardened __import__ blocking
+Security guarantees:
+1. Receives ONLY the current request's dataset (base64 parquet bytes OR single temp path
+   which is unlinked immediately after loading into memory — zero filesystem exposure).
+2. Heavy C-extension libraries (duckdb, numpy, pandas, pyarrow) are imported FIRST and
+   the dataset is loaded into memory cleanly.
+3. Writes `baseline_rss_mb` to `ready_file` (if provided) so the parent psutil RSS-delta
+   watchdog applies `memory_mb` STRICTLY ON TOP of the post-import baseline memory.
+4. ONLY AFTER imports & dataset loading complete:
+   - ALL file readers (pd.read_parquet, pd.read_csv, pd.read_excel, np.load, pyarrow.*,
+     builtins.open, etc.) and file writers are disabled.
+   - Network access is disabled (socket, create_connection, getaddrinfo, urllib, http.client).
+   - Process-spawning APIs (os.system, os.popen, subprocess.*) are disabled.
+   - POSIX CPU limit is applied cleanly.
+5. User/LLM code runs in a restricted namespace with hardened __import__ blocking
    module-attribute smuggling such as `from pandas.io.common import os`.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -23,31 +29,20 @@ import subprocess
 import sys
 import traceback
 import types
+from pathlib import Path
 
 
-def _apply_post_import_limits(memory_mb: int, timeout_s: int) -> None:
+def _apply_cpu_limit(timeout_s: int) -> None:
     try:
         import resource
 
-        # Apply CPU limit safely
         cpu_limit = max(2, int(timeout_s) + 2)
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
-
-        # Apply RLIMIT_DATA (heap growth cap) rather than RLIMIT_AS so Arrow/OpenBLAS
-        # virtual address reservations do not crash legitimate pandas/pyarrow workloads.
-        mem_bytes = int(memory_mb) * 1024 * 1024
-        try:
-            current_soft, current_hard = resource.getrlimit(resource.RLIMIT_DATA)
-            if current_hard == resource.RLIM_INFINITY or mem_bytes <= current_hard:
-                resource.setrlimit(resource.RLIMIT_DATA, (mem_bytes, current_hard))
-        except (ValueError, OSError):
-            pass
     except Exception:  # noqa: S110
-        # Non-POSIX platforms (Windows) rely on the parent psutil RSS memory watchdog.
         pass
 
 
-def _disable_network_and_exec() -> None:
+def _disable_io_network_and_exec(pd, np) -> None:
     import socket
 
     def _blocked_net(*_args, **_kwargs):
@@ -77,6 +72,75 @@ def _disable_network_and_exec() -> None:
     for attr in ("Popen", "run", "call", "check_call", "check_output"):
         if hasattr(subprocess, attr):
             setattr(subprocess, attr, _blocked_exec)
+
+    def _blocked_file_io(*_args, **_kwargs):
+        raise PermissionError("File I/O is disabled inside the sandbox.")
+
+    # Block ALL pandas file readers & constructors
+    for fn_name in (
+        "read_parquet",
+        "read_csv",
+        "read_excel",
+        "read_table",
+        "read_fwf",
+        "read_json",
+        "read_html",
+        "read_xml",
+        "read_hdf",
+        "read_feather",
+        "read_orc",
+        "read_pickle",
+        "read_sql",
+        "read_sql_query",
+        "read_sql_table",
+        "read_stata",
+        "read_sas",
+        "read_spss",
+        "read_gbq",
+        "read_clipboard",
+        "ExcelFile",
+        "HDFStore",
+        "to_pickle",
+    ):
+        if hasattr(pd, fn_name):
+            setattr(pd, fn_name, _blocked_file_io)
+
+    # Block pandas DataFrame file write methods when given a path/buffer
+    for method_name in (
+        "to_parquet",
+        "to_csv",
+        "to_excel",
+        "to_feather",
+        "to_hdf",
+        "to_pickle",
+        "to_orc",
+        "to_sql",
+        "to_stata",
+        "to_xml",
+    ):
+        if hasattr(pd.DataFrame, method_name):
+            setattr(pd.DataFrame, method_name, _blocked_file_io)
+
+    # Block numpy file readers/writers
+    for fn_name in ("load", "loadtxt", "genfromtxt", "fromfile", "memmap", "save", "savez", "savez_compressed", "savetxt"):
+        if hasattr(np, fn_name):
+            setattr(np, fn_name, _blocked_file_io)
+
+    # Block pyarrow file readers if already imported
+    for pa_mod_name in ("pyarrow", "pyarrow.parquet", "pyarrow.csv", "pyarrow.ipc", "pyarrow.feather"):
+        pa_mod = sys.modules.get(pa_mod_name)
+        if pa_mod is not None:
+            for attr in ("read_table", "read_csv", "read_feather", "OSFile", "memory_map", "ParquetFile", "open_file"):
+                if hasattr(pa_mod, attr):
+                    setattr(pa_mod, attr, _blocked_file_io)
+
+    # Block builtins.open and os.open/listdir/scandir
+    import builtins as _bi
+
+    _bi.open = _blocked_file_io
+    for attr in ("open", "listdir", "scandir", "walk", "remove", "unlink", "rename", "mkdir", "makedirs", "rmdir"):
+        if hasattr(os, attr):
+            setattr(os, attr, _blocked_file_io)
 
 
 def _serialize_val(v):
@@ -122,13 +186,30 @@ def _df_to_payload(df, max_rows: int):
 
 
 def _make_safe_import(orig_import, allowed_roots: set[str]):
+    forbidden_items = {
+        "os",
+        "sys",
+        "subprocess",
+        "socket",
+        "shutil",
+        "pathlib",
+        "ctypes",
+        "builtins",
+        "importlib",
+        "io",
+        "urllib",
+        "http",
+        "requests",
+        "ssl",
+        "pyarrow",
+    }
+
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level != 0:
             raise ImportError("Relative imports are disabled inside the sandbox.")
         root = name.split(".")[0]
         if root not in allowed_roots:
             raise ImportError(f"Import of '{root}' is disabled inside the sandbox.")
-        # Reject internal submodule smuggling like `pandas.io.common`
         if name.startswith("pandas.") and name not in {"pandas.api", "pandas.tseries"}:
             raise ImportError(f"Submodule import '{name}' is disabled inside the sandbox.")
         mod = orig_import(name, globals, locals, fromlist, level)
@@ -136,7 +217,7 @@ def _make_safe_import(orig_import, allowed_roots: set[str]):
             for item in fromlist:
                 if item == "*":
                     raise ImportError("Wildcard imports are disabled inside the sandbox.")
-                if item in {"os", "sys", "subprocess", "socket", "shutil", "pathlib", "ctypes", "builtins", "importlib", "io", "urllib", "http", "requests", "ssl"}:
+                if item in forbidden_items:
                     raise ImportError(f"Import of '{item}' from '{name}' is disabled inside the sandbox.")
                 attr = getattr(mod, item, None)
                 if isinstance(attr, types.ModuleType):
@@ -152,21 +233,32 @@ def _make_safe_import(orig_import, allowed_roots: set[str]):
 
 def main() -> None:
     payload = json.loads(sys.stdin.read())
-    parquet_path = payload["parquet_path"]
     language = payload["language"]
     code = payload["code"]
     memory_mb = int(payload["memory_mb"])
     timeout_s = int(payload["timeout_s"])
     max_rows = int(payload["max_rows"])
+    ready_file = payload.get("ready_file")
 
-    # STEP 1: Import data libraries & read parquet BEFORE disabling network / setting heap limits
+    # STEP 1: Import data libraries & load ONLY the current request's dataset into memory
     import duckdb
     import numpy as np
     import pandas as pd
 
-    df_src = pd.read_parquet(parquet_path)
+    if payload.get("parquet_b64"):
+        raw_bytes = base64.b64decode(payload["parquet_b64"])
+        df_src = pd.read_parquet(io.BytesIO(raw_bytes))
+        del raw_bytes
+    else:
+        pq_path = Path(payload["parquet_path"])
+        df_src = pd.read_parquet(pq_path)
+        # Immediately unlink request copy so no dataset file exists on disk during execution
+        try:
+            pq_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
-    # Record baseline RSS after imports so container/watchdog measures user code growth properly
+    # Measure baseline RSS strictly AFTER imports and dataset load
     baseline_rss_mb = 0.0
     try:
         import psutil
@@ -175,9 +267,16 @@ def main() -> None:
     except Exception:  # noqa: S110
         pass
 
-    # STEP 2: Apply post-import resource limits, network disabling & OS-exec lockdown
-    _apply_post_import_limits(memory_mb, timeout_s)
-    _disable_network_and_exec()
+    # Signal baseline to parent watchdog so memory_mb is applied ON TOP of post-import baseline
+    if ready_file:
+        try:
+            Path(ready_file).write_text(json.dumps({"baseline_rss_mb": baseline_rss_mb}), encoding="utf-8")
+        except OSError:
+            pass
+
+    # STEP 2: Apply CPU limit, disable ALL file readers/writers, network, and OS execution
+    _apply_cpu_limit(timeout_s)
+    _disable_io_network_and_exec(pd, np)
 
     if language == "sql":
         conn = duckdb.connect(
@@ -229,11 +328,6 @@ def main() -> None:
         "scipy",
     }
     safe_import = _make_safe_import(_bi.__import__, allowed_mods)
-
-    def _blocked_open(*_args, **_kwargs):
-        raise PermissionError("File I/O is disabled inside the sandbox.")
-
-    _bi.open = _blocked_open
 
     safe_builtins = {
         "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
