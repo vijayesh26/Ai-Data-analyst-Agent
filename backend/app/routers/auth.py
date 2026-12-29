@@ -58,13 +58,20 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
             detail="An account with this email already exists.",
         )
 
-    # First registered user becomes admin; subsequent users default to 'analyst'
-    is_first_user = db.query(User).count() == 0
+    # Assign 'admin' ONLY when INITIAL_ADMIN_EMAIL explicitly matches and no admin exists yet.
+    # Never auto-promote the first arbitrary registrant.
+    settings = get_settings()
+    has_admin = db.query(User).filter(User.role == "admin").count() > 0
+    is_initial_admin = (
+        bool(settings.initial_admin_email)
+        and payload.email == settings.initial_admin_email
+        and not has_admin
+    )
     user = User(
         email=payload.email,
         full_name=payload.full_name.strip(),
         password_hash=hash_password(payload.password),
-        role="admin" if is_first_user else "analyst",
+        role="admin" if is_initial_admin else "analyst",
         is_active=True,
     )
     db.add(user)

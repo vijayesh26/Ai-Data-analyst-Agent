@@ -1,12 +1,12 @@
 """Hardened isolated execution sandbox for DuckDB SQL and Python analytics code.
 
-Security guarantees:
-- Executed in a fresh child subprocess with stripped environment (zero secrets leaked).
-- Read-only access to a temporary copy of the target dataset (file chmod read-only,
-  DuckDB read-only memory table registered from the isolated parquet file).
-- No network access: blocked via AST validation AND runtime socket/urllib disabling.
-- Wall-clock timeout and RSS memory watchdog (plus POSIX rlimits on Linux/Docker).
-- Strict output row and byte limits.
+Supports three execution backends selected via SANDBOX_MODE:
+- container : Dedicated locked-down HTTP sandbox container (UID 65532, read-only rootfs,
+              internal-only Docker network with no internet, no secrets, cap_drop: ALL).
+- docker    : Ephemeral `docker run --rm --network=none --read-only --user 65532:65532
+              --cap-drop=ALL --security-opt no-new-privileges:true --pids-limit=64` container.
+- subprocess: Local dev/test fallback running the exact same hardened `sandbox/runner.py`
+              in a stripped-env child process with a read-only data copy & psutil RSS watchdog.
 """
 
 from __future__ import annotations
@@ -27,15 +27,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 import psutil
 
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Static validators (defense in depth alongside subprocess isolation)
-# ---------------------------------------------------------------------------
+# Canonical runner script shared by container, docker, and subprocess modes
+_RUNNER_SCRIPT_PATH = Path(__file__).resolve().parents[3] / "sandbox" / "runner.py"
+
 _FORBIDDEN_SQL_PATTERNS = re.compile(
     r"\b("
     r"INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|MERGE|"
@@ -59,10 +60,59 @@ _ALLOWED_PY_IMPORTS = {
     "re",
     "json",
     "numpy",
-    "np",
     "pandas",
-    "pd",
     "scipy",
+}
+
+_ALLOWED_PY_FROM_MODULES = {
+    "math",
+    "statistics",
+    "datetime",
+    "decimal",
+    "fractions",
+    "collections",
+    "itertools",
+    "functools",
+    "re",
+    "json",
+    "numpy",
+    "pandas",
+    "scipy",
+}
+
+_FORBIDDEN_MODULE_NAMES = {
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "shutil",
+    "pathlib",
+    "io",
+    "ctypes",
+    "importlib",
+    "builtins",
+    "urllib",
+    "http",
+    "requests",
+    "httpx",
+    "ssl",
+    "ftplib",
+    "tempfile",
+    "glob",
+    "pickle",
+    "marshal",
+    "codecs",
+    "signal",
+    "pty",
+    "fcntl",
+    "posix",
+    "nt",
+    "winreg",
+    "_winapi",
+    "_thread",
+    "threading",
+    "multiprocessing",
+    "_posixsubprocess",
 }
 
 _FORBIDDEN_PY_CALLS = {
@@ -82,7 +132,7 @@ _FORBIDDEN_PY_CALLS = {
     "delattr",
 }
 
-_FORBIDDEN_DUNDER_ATTRS = {
+_FORBIDDEN_ATTRS = {
     "__class__",
     "__bases__",
     "__base__",
@@ -96,6 +146,18 @@ _FORBIDDEN_DUNDER_ATTRS = {
     "__import__",
     "__loader__",
     "__spec__",
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "shutil",
+    "pathlib",
+    "ctypes",
+    "builtins",
+    "importlib",
+    "common",
+    "system",
+    "popen",
 }
 
 
@@ -117,6 +179,7 @@ class SandboxResult:
     error: str | None = None
     execution_ms: int = 0
     peak_memory_mb: float = 0.0
+    sandbox_backend: str = "subprocess"
 
 
 def validate_sql(sql: str) -> str:
@@ -124,7 +187,6 @@ def validate_sql(sql: str) -> str:
     cleaned = sql.strip().rstrip(";").strip()
     if not cleaned:
         raise SandboxValidationError("SQL query is empty.")
-    # Strip SQL line/block comments before inspecting
     no_comments = re.sub(r"--[^\n]*", " ", cleaned)
     no_comments = re.sub(r"/\*.*?\*/", " ", no_comments, flags=re.DOTALL).strip()
     if ";" in no_comments:
@@ -134,7 +196,6 @@ def validate_sql(sql: str) -> str:
         raise SandboxValidationError(
             f"Only read-only SQL queries ({', '.join(_ALLOWED_SQL_STARTERS)}) are allowed."
         )
-    # Remove single-quoted string literals so words like 'delete' inside data filters pass
     without_literals = re.sub(r"'(?:''|[^'])*'", "''", no_comments)
     match = _FORBIDDEN_SQL_PATTERNS.search(without_literals)
     if match:
@@ -156,267 +217,219 @@ def validate_python(code: str) -> str:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_pkg = alias.name.split(".")[0]
-                if root_pkg not in _ALLOWED_PY_IMPORTS:
-                    raise SandboxValidationError(f"Import of '{root_pkg}' is not allowed in the sandbox.")
+                parts = alias.name.split(".")
+                if parts[0] not in _ALLOWED_PY_IMPORTS or len(parts) > 1:
+                    raise SandboxValidationError(f"Import of '{alias.name}' is not allowed in the sandbox.")
         elif isinstance(node, ast.ImportFrom):
-            root_pkg = (node.module or "").split(".")[0]
-            if root_pkg not in _ALLOWED_PY_IMPORTS:
-                raise SandboxValidationError(f"Import from '{root_pkg}' is not allowed in the sandbox.")
+            if node.level and node.level > 0:
+                raise SandboxValidationError("Relative imports are not allowed in the sandbox.")
+            mod_name = node.module or ""
+            # Block deep/internal submodule imports such as `from pandas.io.common import os`
+            if mod_name not in _ALLOWED_PY_FROM_MODULES:
+                raise SandboxValidationError(f"Import from '{mod_name}' is not allowed in the sandbox.")
+            for alias in node.names:
+                if alias.name == "*":
+                    raise SandboxValidationError("Wildcard imports are not allowed in the sandbox.")
+                if alias.name in _FORBIDDEN_MODULE_NAMES:
+                    raise SandboxValidationError(
+                        f"Importing '{alias.name}' from '{mod_name}' is not allowed in the sandbox."
+                    )
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PY_CALLS:
                 raise SandboxValidationError(f"Call to '{node.func.id}()' is not allowed in the sandbox.")
         elif isinstance(node, ast.Attribute):
-            if node.attr in _FORBIDDEN_DUNDER_ATTRS:
+            if node.attr in _FORBIDDEN_ATTRS:
                 raise SandboxValidationError(f"Access to '{node.attr}' is not allowed in the sandbox.")
-        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_DUNDER_ATTRS:
-            raise SandboxValidationError(f"Reference to '{node.id}' is not allowed in the sandbox.")
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_ATTRS:
+            # Allow common variable names only when not matching dunder/module escapes
+            if node.id.startswith("__") or node.id in _FORBIDDEN_MODULE_NAMES:
+                raise SandboxValidationError(f"Reference to '{node.id}' is not allowed in the sandbox.")
 
     return code
 
 
-# ---------------------------------------------------------------------------
-# Subprocess runner script (executed in isolated child process)
-# ---------------------------------------------------------------------------
-_RUNNER_SCRIPT = r'''
-import io
-import json
-import math
-import os
-import sys
-import traceback
-import contextlib
-
-# Apply POSIX resource limits when running on Linux/macOS (Docker)
-def _apply_limits(memory_mb, timeout_s):
-    try:
-        import resource
-        mem_bytes = int(memory_mb) * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        resource.setrlimit(resource.RLIMIT_CPU, (int(timeout_s) + 2, int(timeout_s) + 2))
-    except Exception:
-        pass
-
-# Disable network access at runtime inside the sandbox process
-def _disable_network():
-    import socket
-    def _blocked(*args, **kwargs):
-        raise PermissionError("Network access is disabled inside the sandbox.")
-    socket.socket = _blocked
-    socket.create_connection = _blocked
-    socket.getaddrinfo = _blocked
-
-def _serialize_val(v):
-    if v is None:
-        return None
-    try:
-        import numpy as np
-        import pandas as pd
-        if isinstance(v, (np.bool_, bool)):
-            return bool(v)
-        if isinstance(v, (np.integer,)):
-            return int(v)
-        if isinstance(v, (np.floating, float)):
-            fv = float(v)
-            if math.isnan(fv) or math.isinf(fv):
-                return None
-            return round(fv, 6)
-        if isinstance(v, pd.Timestamp):
-            return v.isoformat()
-        if pd.isna(v):
-            return None
-    except Exception:
-        pass
-    if isinstance(v, (int, str, bool)):
-        return v
-    if isinstance(v, float):
-        if math.isnan(v) or math.isinf(v):
-            return None
-        return round(v, 6)
-    return str(v)
-
-def _df_to_payload(df, max_rows):
-    truncated = len(df) > max_rows
-    sliced = df.head(max_rows)
-    cols = [str(c) for c in sliced.columns]
-    rows = [
-        {col: _serialize_val(val) for col, val in zip(cols, tup)}
-        for tup in sliced.itertuples(index=False, name=None)
-    ]
-    return cols, rows, int(len(df)), truncated
-
-def main():
-    payload = json.loads(sys.stdin.read())
-    parquet_path = payload["parquet_path"]
-    language = payload["language"]
-    code = payload["code"]
-    memory_mb = int(payload["memory_mb"])
-    timeout_s = int(payload["timeout_s"])
-    max_rows = int(payload["max_rows"])
-
-    _apply_limits(memory_mb, timeout_s)
-    _disable_network()
-
-    import numpy as np
-    import pandas as pd
-    import duckdb
-
-    if language == "sql":
-        conn = duckdb.connect(database=":memory:", config={
-            "enable_external_access": False,
-            "threads": 2,
-            "memory_limit": f"{max(128, int(memory_mb * 0.75))}MB",
-        })
-        try:
-            # Load read-only parquet before disabling external access by creating a table via pandas
-            df_src = pd.read_parquet(parquet_path)
-            conn.register("data", df_src)
-            result_df = conn.execute(code).fetchdf()
-        finally:
-            conn.close()
-        cols, rows, row_count, truncated = _df_to_payload(result_df, max_rows)
-        print(json.dumps({
-            "success": True,
-            "columns": cols,
-            "rows": rows,
-            "row_count": row_count,
-            "truncated": truncated,
-            "stdout": "",
-            "summary_text": "",
-        }))
-        return
-
-    # Python mode: read-only dataframe copy, restricted builtins, no open/eval/exec
-    df = pd.read_parquet(parquet_path)
-    safe_builtins = {
-        "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
-        "enumerate": enumerate, "filter": filter, "float": float, "int": int,
-        "len": len, "list": list, "map": map, "max": max, "min": min,
-        "pow": pow, "print": print, "range": range, "reversed": reversed,
-        "round": round, "set": set, "sorted": sorted, "str": str, "sum": sum,
-        "tuple": tuple, "zip": zip, "True": True, "False": False, "None": None,
-        "isinstance": isinstance,
-    }
-    import builtins as _bi
-    orig_import = _bi.__import__
-    allowed_mods = {
-        "math", "statistics", "datetime", "decimal", "fractions",
-        "collections", "itertools", "functools", "re", "json",
-        "numpy", "pandas", "scipy",
-    }
-    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-        root = name.split(".")[0]
-        if root not in allowed_mods:
-            raise ImportError(f"Import of '{root}' is disabled inside the sandbox.")
-        return orig_import(name, globals, locals, fromlist, level)
-    safe_builtins["__import__"] = _safe_import
-
-    # Block direct file writing via builtins.open
-    def _blocked_open(*args, **kwargs):
-        raise PermissionError("File I/O is disabled inside the sandbox.")
-    _bi.open = _blocked_open
-
-    env_globals = {
-        "__builtins__": safe_builtins,
-        "df": df.copy(deep=True),
-        "pd": pd,
-        "np": np,
-        "result": None,
-        "summary": "",
-    }
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        exec(compile(code, "<sandbox>", "exec"), env_globals, env_globals)
-
-    res = env_globals.get("result")
-    summary_text = str(env_globals.get("summary") or "")
-    stdout_text = buf.getvalue()[:10000]
-
-    if isinstance(res, pd.DataFrame):
-        cols, rows, row_count, truncated = _df_to_payload(res, max_rows)
-    elif isinstance(res, pd.Series):
-        cols, rows, row_count, truncated = _df_to_payload(res.reset_index(), max_rows)
-    elif isinstance(res, dict):
-        cols = ["metric", "value"]
-        rows = [{"metric": str(k), "value": _serialize_val(v)} for k, v in list(res.items())[:max_rows]]
-        row_count = len(res)
-        truncated = len(res) > max_rows
-    elif isinstance(res, (list, tuple)) and res and isinstance(res[0], dict):
-        out_df = pd.DataFrame(res)
-        cols, rows, row_count, truncated = _df_to_payload(out_df, max_rows)
-    elif res is not None:
-        cols = ["result"]
-        rows = [{"result": _serialize_val(res)}]
-        row_count = 1
-        truncated = False
-    else:
-        cols, rows, row_count, truncated = [], [], 0, False
-
-    print(json.dumps({
-        "success": True,
-        "columns": cols,
-        "rows": rows,
-        "row_count": row_count,
-        "truncated": truncated,
-        "stdout": stdout_text,
-        "summary_text": summary_text[:4000],
-    }))
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(json.dumps({
-            "success": False,
-            "error": f"{type(exc).__name__}: {exc}",
-            "traceback": traceback.format_exc(limit=3)[-1000:],
-        }))
-        sys.exit(1)
-'''
-
-
-def execute_in_sandbox(
-    parquet_path: Path | str,
-    code: str,
-    language: str = "sql",
-    timeout_seconds: int | None = None,
-    memory_mb: int | None = None,
-) -> SandboxResult:
-    """Run SQL or Python code against a read-only copy of parquet_path inside an isolated subprocess."""
+def resolve_sandbox_backend() -> str:
     settings = get_settings()
-    timeout_s = timeout_seconds or settings.sandbox_timeout_seconds
-    mem_mb = memory_mb or settings.sandbox_memory_mb
-    max_rows = settings.sandbox_max_output_rows
-    max_bytes = settings.sandbox_max_output_bytes
+    mode = settings.sandbox_mode
+    if mode == "container":
+        return "container"
+    if mode == "docker":
+        return "docker"
+    if mode == "subprocess":
+        return "subprocess"
+    # Auto mode: prefer isolated HTTP sandbox container, then docker CLI, then subprocess
+    if settings.sandbox_service_url:
+        return "container"
+    if shutil.which("docker"):
+        return "docker"
+    return "subprocess"
 
-    start = time.perf_counter()
-    lang = language.lower().strip()
 
-    try:
-        if lang == "sql":
-            validated_code = validate_sql(code)
-        elif lang == "python":
-            validated_code = validate_python(code)
-        else:
-            raise SandboxValidationError(f"Unsupported sandbox language: {language}")
-    except SandboxValidationError as exc:
+def _build_result_from_parsed(
+    parsed: dict[str, Any] | None,
+    stderr: str,
+    *,
+    lang: str,
+    validated_code: str,
+    elapsed_ms: int,
+    peak_mem: float,
+    backend: str,
+) -> SandboxResult:
+    if parsed and parsed.get("success"):
         return SandboxResult(
-            success=False,
+            success=True,
             language=lang,
-            code=code,
-            error=str(exc),
-            execution_ms=int((time.perf_counter() - start) * 1000),
+            code=validated_code,
+            columns=parsed.get("columns", []),
+            rows=parsed.get("rows", []),
+            row_count=int(parsed.get("row_count", 0)),
+            truncated=bool(parsed.get("truncated", False)),
+            stdout=parsed.get("stdout", ""),
+            summary_text=parsed.get("summary_text", ""),
+            execution_ms=elapsed_ms,
+            peak_memory_mb=round(peak_mem, 2),
+            sandbox_backend=backend,
         )
+    err_msg = (parsed or {}).get("error") or (stderr.strip()[:500] if stderr else "Unknown sandbox error")
+    return SandboxResult(
+        success=False,
+        language=lang,
+        code=validated_code,
+        error=err_msg,
+        execution_ms=elapsed_ms,
+        peak_memory_mb=round(peak_mem, 2),
+        sandbox_backend=backend,
+    )
 
-    src_path = Path(parquet_path).resolve()
-    if not src_path.exists():
+
+def _execute_via_container(
+    src_path: Path, lang: str, validated_code: str, timeout_s: int, mem_mb: int, max_rows: int
+) -> SandboxResult:
+    settings = get_settings()
+    start = time.perf_counter()
+    rel_path = src_path.resolve().relative_to(settings.storage_path).as_posix()
+    url = settings.sandbox_service_url.rstrip("/") + "/execute"
+    try:
+        with httpx.Client(timeout=timeout_s + 5.0) as client:
+            resp = client.post(
+                url,
+                json={
+                    "relative_parquet_path": rel_path,
+                    "language": lang,
+                    "code": validated_code,
+                    "timeout_s": timeout_s,
+                    "memory_mb": mem_mb,
+                    "max_rows": max_rows,
+                },
+            )
+            parsed = resp.json()
+    except Exception as exc:
         return SandboxResult(
             success=False,
             language=lang,
             code=validated_code,
-            error="Dataset file is missing from storage.",
+            error=f"Isolated sandbox container error: {exc}",
+            execution_ms=int((time.perf_counter() - start) * 1000),
+            sandbox_backend="container",
         )
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    return _build_result_from_parsed(
+        parsed,
+        "",
+        lang=lang,
+        validated_code=validated_code,
+        elapsed_ms=elapsed_ms,
+        peak_mem=0.0,
+        backend="container",
+    )
 
+
+def _execute_via_docker(
+    src_path: Path, lang: str, validated_code: str, timeout_s: int, mem_mb: int, max_rows: int
+) -> SandboxResult:
+    settings = get_settings()
+    start = time.perf_counter()
+    payload = json.dumps(
+        {
+            "parquet_path": "/data/data.parquet",
+            "language": lang,
+            "code": validated_code,
+            "memory_mb": mem_mb,
+            "timeout_s": timeout_s,
+            "max_rows": max_rows,
+        }
+    )
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--network=none",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",  # noqa: S108
+        "--user",
+        "65532:65532",
+        "--cap-drop=ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--pids-limit=64",
+        f"--memory={mem_mb}m",
+        f"--memory-swap={mem_mb}m",
+        "--cpus=1.0",
+        "-v",
+        f"{src_path.resolve()}:/data/data.parquet:ro",
+        settings.sandbox_docker_image,
+        "python",
+        "/sandbox/runner.py",
+    ]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            cmd,
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return SandboxResult(
+            success=False,
+            language=lang,
+            code=validated_code,
+            error=f"Container execution timed out after {timeout_s}s.",
+            execution_ms=int((time.perf_counter() - start) * 1000),
+            sandbox_backend="docker",
+        )
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    raw_out = (proc.stdout or "").strip().splitlines()
+    parsed = None
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out[-1])
+        except json.JSONDecodeError:
+            parsed = None
+    return _build_result_from_parsed(
+        parsed,
+        proc.stderr or "",
+        lang=lang,
+        validated_code=validated_code,
+        elapsed_ms=elapsed_ms,
+        peak_mem=0.0,
+        backend="docker",
+    )
+
+
+def _execute_via_subprocess(
+    src_path: Path,
+    lang: str,
+    validated_code: str,
+    timeout_s: int,
+    mem_mb: int,
+    max_rows: int,
+    max_bytes: int,
+) -> SandboxResult:
+    start = time.perf_counter()
     tmp_dir = tempfile.mkdtemp(prefix="analyst_sbx_")
     try:
         ro_data_path = Path(tmp_dir) / "data.parquet"
@@ -426,10 +439,9 @@ def execute_in_sandbox(
         except OSError:
             pass
 
-        # Strip ALL secrets from child environment
         minimal_env = {
             "PATH": os.environ.get("PATH", ""),
-            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),  # Needed on Windows for sockets/dlls
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
             "TMP": tmp_dir,
             "TEMP": tmp_dir,
             "HOME": tmp_dir,
@@ -438,7 +450,6 @@ def execute_in_sandbox(
             "OPENBLAS_NUM_THREADS": "1",
             "OMP_NUM_THREADS": "1",
         }
-
         payload = json.dumps(
             {
                 "parquet_path": str(ro_data_path),
@@ -449,9 +460,8 @@ def execute_in_sandbox(
                 "max_rows": max_rows,
             }
         )
-
         proc = subprocess.Popen(  # noqa: S603
-            [sys.executable, "-c", _RUNNER_SCRIPT],
+            [sys.executable, str(_RUNNER_SCRIPT_PATH)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -470,16 +480,30 @@ def execute_in_sandbox(
                 p = psutil.Process(proc.pid)
                 while not stop_watch.is_set() and proc.poll() is None:
                     try:
-                        rss_mb = p.memory_info().rss / (1024 * 1024)
-                        if rss_mb > peak_mem:
-                            peak_mem = rss_mb
-                        if rss_mb > mem_mb * 1.15:  # Allow slight Python/Arrow baseline headroom
-                            killed_reason.append(f"Memory limit exceeded ({rss_mb:.1f} MB > {mem_mb} MB).")
-                            proc.kill()
+                        procs = [p]
+                        try:
+                            procs.extend(p.children(recursive=True))
+                        except psutil.NoSuchProcess:
+                            pass
+                        total_rss_mb = 0.0
+                        for member in procs:
+                            try:
+                                total_rss_mb += member.memory_info().rss / (1024 * 1024)
+                            except psutil.NoSuchProcess:
+                                continue
+                        if total_rss_mb > peak_mem:
+                            peak_mem = total_rss_mb
+                        if total_rss_mb > mem_mb:
+                            killed_reason.append(f"Memory limit exceeded ({total_rss_mb:.1f} MB > {mem_mb} MB).")
+                            for member in reversed(procs):
+                                try:
+                                    member.kill()
+                                except psutil.NoSuchProcess:
+                                    pass
                             break
                     except psutil.NoSuchProcess:
                         break
-                    stop_watch.wait(0.1)
+                    stop_watch.wait(0.05)
             except Exception as exc:
                 logger.debug("Memory watchdog exited: %s", exc)
 
@@ -498,13 +522,13 @@ def execute_in_sandbox(
                 error=f"Execution timed out after {timeout_s}s.",
                 execution_ms=int((time.perf_counter() - start) * 1000),
                 peak_memory_mb=round(peak_mem, 2),
+                sandbox_backend="subprocess",
             )
         finally:
             stop_watch.set()
             watcher.join(timeout=0.5)
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
-
         if killed_reason:
             return SandboxResult(
                 success=False,
@@ -513,8 +537,8 @@ def execute_in_sandbox(
                 error=killed_reason[0],
                 execution_ms=elapsed_ms,
                 peak_memory_mb=round(peak_mem, 2),
+                sandbox_backend="subprocess",
             )
-
         if len(stdout.encode("utf-8")) > max_bytes:
             return SandboxResult(
                 success=False,
@@ -523,42 +547,25 @@ def execute_in_sandbox(
                 error=f"Output exceeded maximum allowed size ({max_bytes} bytes).",
                 execution_ms=elapsed_ms,
                 peak_memory_mb=round(peak_mem, 2),
+                sandbox_backend="subprocess",
             )
-
         raw_out = stdout.strip().splitlines()
-        parsed: dict[str, Any] | None = None
+        parsed = None
         if raw_out:
             try:
                 parsed = json.loads(raw_out[-1])
             except json.JSONDecodeError:
                 parsed = None
-
-        if parsed and parsed.get("success"):
-            return SandboxResult(
-                success=True,
-                language=lang,
-                code=validated_code,
-                columns=parsed.get("columns", []),
-                rows=parsed.get("rows", []),
-                row_count=int(parsed.get("row_count", 0)),
-                truncated=bool(parsed.get("truncated", False)),
-                stdout=parsed.get("stdout", ""),
-                summary_text=parsed.get("summary_text", ""),
-                execution_ms=elapsed_ms,
-                peak_memory_mb=round(peak_mem, 2),
-            )
-
-        err_msg = (parsed or {}).get("error") or (stderr.strip()[:500] if stderr else "Unknown sandbox error")
-        return SandboxResult(
-            success=False,
-            language=lang,
-            code=validated_code,
-            error=err_msg,
-            execution_ms=elapsed_ms,
-            peak_memory_mb=round(peak_mem, 2),
+        return _build_result_from_parsed(
+            parsed,
+            stderr,
+            lang=lang,
+            validated_code=validated_code,
+            elapsed_ms=elapsed_ms,
+            peak_mem=peak_mem,
+            backend="subprocess",
         )
     finally:
-        # Ensure read-only copy can be removed cleanly on Windows
         for root, _, files in os.walk(tmp_dir):
             for fname in files:
                 fpath = os.path.join(root, fname)
@@ -567,3 +574,55 @@ def execute_in_sandbox(
                 except OSError:
                     pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def execute_in_sandbox(
+    parquet_path: Path | str,
+    code: str,
+    language: str = "sql",
+    timeout_seconds: int | None = None,
+    memory_mb: int | None = None,
+    skip_ast_check: bool = False,
+) -> SandboxResult:
+    """Validate and run SQL or Python code inside the configured isolated sandbox."""
+    settings = get_settings()
+    timeout_s = timeout_seconds or settings.sandbox_timeout_seconds
+    mem_mb = memory_mb or settings.sandbox_memory_mb
+    max_rows = settings.sandbox_max_output_rows
+    max_bytes = settings.sandbox_max_output_bytes
+
+    start = time.perf_counter()
+    lang = language.lower().strip()
+
+    try:
+        if lang == "sql":
+            validated_code = validate_sql(code)
+        elif lang == "python":
+            validated_code = code if skip_ast_check else validate_python(code)
+        else:
+            raise SandboxValidationError(f"Unsupported sandbox language: {language}")
+    except SandboxValidationError as exc:
+        return SandboxResult(
+            success=False,
+            language=lang,
+            code=code,
+            error=str(exc),
+            execution_ms=int((time.perf_counter() - start) * 1000),
+            sandbox_backend=resolve_sandbox_backend(),
+        )
+
+    src_path = Path(parquet_path).resolve()
+    if not src_path.exists():
+        return SandboxResult(
+            success=False,
+            language=lang,
+            code=validated_code,
+            error="Dataset file is missing from storage.",
+        )
+
+    backend = resolve_sandbox_backend()
+    if backend == "container":
+        return _execute_via_container(src_path, lang, validated_code, timeout_s, mem_mb, max_rows)
+    if backend == "docker":
+        return _execute_via_docker(src_path, lang, validated_code, timeout_s, mem_mb, max_rows)
+    return _execute_via_subprocess(src_path, lang, validated_code, timeout_s, mem_mb, max_rows, max_bytes)

@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
-import secrets
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
 from typing import List
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PLACEHOLDER_PATTERNS = (
+    "change_me",
+    "changeme",
+    "placeholder",
+    "your_secret",
+    "your-secret",
+    "secret_key_here",
+    "replace_me",
+    "example",
+)
 
 
 class Settings(BaseSettings):
@@ -27,11 +38,19 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
-    # Security
-    jwt_secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
+    # Security — JWT_SECRET_KEY MUST be explicitly provided and non-placeholder
+    jwt_secret_key: str = Field(..., min_length=32)
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
+
+    # Initial admin bootstrap (NEVER auto-promote the first random registrant)
+    initial_admin_email: str = ""
+    initial_admin_password: str = ""
+    initial_admin_name: str = "Administrator"
+
+    # Reverse-proxy trust: X-Forwarded-For is honored ONLY when direct peer matches one of these IPs/CIDRs
+    trusted_proxy_ips: str = ""
 
     # Database (PostgreSQL in prod/docker; SQLite default for zero-config local dev/tests)
     database_url: str = "sqlite:///./data/analyst.db"
@@ -54,7 +73,11 @@ class Settings(BaseSettings):
     rate_limit_auth_per_minute: int = 20
     rate_limit_agent_per_minute: int = 30
 
-    # Isolated sandbox
+    # Isolated sandbox execution
+    # Modes: container (dedicated HTTP sandbox container on internal network) | docker (ephemeral docker run --network=none) | subprocess | auto
+    sandbox_mode: str = "auto"
+    sandbox_service_url: str = ""
+    sandbox_docker_image: str = "ai-analyst-sandbox:latest"
     sandbox_timeout_seconds: int = 15
     sandbox_memory_mb: int = 512
     sandbox_max_output_rows: int = 1000
@@ -68,9 +91,26 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = "https://api.openai.com/v1"
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-3-5-sonnet-latest"
+    anthropic_model: str = "claude-sonnet-5-6"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.1"
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def validate_jwt_secret(cls, value: str) -> str:
+        secret = value.strip()
+        if not secret:
+            raise ValueError("JWT_SECRET_KEY must be set and cannot be empty.")
+        if len(secret) < 32:
+            raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
+        lower = secret.lower()
+        for pat in _PLACEHOLDER_PATTERNS:
+            if pat in lower:
+                raise ValueError(
+                    f"JWT_SECRET_KEY appears to use a placeholder value ('{pat}'). "
+                    "Generate a strong random secret with: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+                )
+        return secret
 
     @field_validator("llm_provider")
     @classmethod
@@ -79,6 +119,19 @@ class Settings(BaseSettings):
         if normalized not in {"local", "openai", "anthropic", "ollama"}:
             raise ValueError(f"Unsupported LLM_PROVIDER: {value}")
         return normalized
+
+    @field_validator("sandbox_mode")
+    @classmethod
+    def validate_sandbox_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"auto", "container", "docker", "subprocess"}:
+            raise ValueError(f"Unsupported SANDBOX_MODE: {value}")
+        return normalized
+
+    @field_validator("initial_admin_email")
+    @classmethod
+    def normalize_admin_email(cls, value: str) -> str:
+        return value.strip().lower()
 
     @property
     def cors_origins(self) -> List[str]:
@@ -97,6 +150,19 @@ class Settings(BaseSettings):
         path = Path(self.storage_dir).resolve()
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def trusted_proxy_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for raw in self.trusted_proxy_ips.split(","):
+            entry = raw.strip()
+            if not entry:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(entry, strict=False))
+            except ValueError:
+                continue
+        return nets
 
     @property
     def effective_llm_provider(self) -> str:

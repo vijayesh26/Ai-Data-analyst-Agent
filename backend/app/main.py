@@ -14,12 +14,38 @@ from fastapi.responses import JSONResponse
 
 from app import __version__
 from app.config import get_settings
-from app.database import init_db
+from app.database import SessionLocal, init_db
 from app.logging_config import configure_logging, request_id_ctx, user_id_ctx
+from app.models import User
 from app.rate_limit import client_identifier, rate_limiter
 from app.routers import analysis, auth, charts, cleaning, datasets, insights, reports, system
+from app.security import hash_password
 
 logger = logging.getLogger("analyst.api")
+
+
+def bootstrap_initial_admin() -> None:
+    """Create the initial admin account from env vars if configured and absent."""
+    settings = get_settings()
+    if not settings.initial_admin_email or not settings.initial_admin_password:
+        return
+    db = SessionLocal()
+    try:
+        existing = db.query(User).filter(User.email == settings.initial_admin_email).first()
+        if existing is None:
+            db.add(
+                User(
+                    email=settings.initial_admin_email,
+                    full_name=settings.initial_admin_name.strip() or "Administrator",
+                    password_hash=hash_password(settings.initial_admin_password),
+                    role="admin",
+                    is_active=True,
+                )
+            )
+            db.commit()
+            logger.info("Bootstrapped initial admin user: %s", settings.initial_admin_email)
+    finally:
+        db.close()
 
 
 @asynccontextmanager
@@ -28,6 +54,7 @@ async def lifespan(_app: FastAPI):
     configure_logging(settings.log_level)
     settings.storage_path.mkdir(parents=True, exist_ok=True)
     init_db()
+    bootstrap_initial_admin()
     logger.info(
         "Started %s v%s (env=%s, llm=%s)",
         settings.app_name,

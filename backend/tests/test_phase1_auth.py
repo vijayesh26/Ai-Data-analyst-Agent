@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi.testclient import TestClient
 
+from app.config import get_settings
 from tests.conftest import make_auth_headers
 
 
-def test_register_login_refresh_logout_flow(client: TestClient):
-    headers, reg = make_auth_headers(client, "admin@example.com", "Admin User")
-    assert reg["user"]["role"] == "admin"  # First registered user is admin
+def test_register_login_refresh_logout_flow(client: TestClient, monkeypatch):
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "admin@example.com")
+    get_settings.cache_clear()
 
-    # Second user defaults to analyst
+    headers, reg = make_auth_headers(client, "admin@example.com", "Admin User")
+    assert reg["user"]["role"] == "admin"
+
+    # Subsequent user defaults to analyst
     _, reg2 = make_auth_headers(client, "analyst@example.com", "Analyst User")
     assert reg2["user"]["role"] == "analyst"
 
@@ -58,7 +64,10 @@ def test_register_login_refresh_logout_flow(client: TestClient):
     assert after_logout.status_code == 401
 
 
-def test_rbac_admin_only_endpoints(client: TestClient):
+def test_rbac_admin_only_endpoints(client: TestClient, monkeypatch):
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "boss@example.com")
+    get_settings.cache_clear()
+
     admin_headers, _ = make_auth_headers(client, "boss@example.com", "Boss")
     analyst_headers, analyst = make_auth_headers(client, "user@example.com", "Analyst")
 
@@ -80,9 +89,11 @@ def test_rbac_admin_only_endpoints(client: TestClient):
     assert upd.json()["role"] == "viewer"
 
     # Viewer cannot upload datasets
-    viewer_headers = {
-        "Authorization": f"Bearer {client.post('/api/v1/auth/login', json={'email': 'user@example.com', 'password': 'StrongPass123!'}).json()['access_token']}"
-    }
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "user@example.com", "password": "StrongPass123!"},
+    ).json()["access_token"]
+    viewer_headers = {"Authorization": f"Bearer {token}"}
     upload = client.post(
         "/api/v1/datasets/upload",
         headers=viewer_headers,
@@ -93,3 +104,4 @@ def test_rbac_admin_only_endpoints(client: TestClient):
     logs = client.get("/api/v1/auth/audit-logs", headers=admin_headers)
     assert logs.status_code == 200
     assert any(entry["action"] == "admin.role_updated" for entry in logs.json())
+    os.environ["INITIAL_ADMIN_EMAIL"] = ""

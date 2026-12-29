@@ -5,9 +5,11 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-analyst_db}
       POSTGRES_USER: ${POSTGRES_USER:-analyst}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-analyst_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-analyst} -d ${POSTGRES_DB:-analyst_db}"]
       interval: 10s
@@ -20,11 +22,42 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    networks:
+      - backend_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # Isolated code-execution sandbox container:
+  # - Separate unprivileged user (UID/GID 65532), distinct from API container user
+  # - Internal-only network (no outbound internet, no access to postgres/redis)
+  # - Zero secrets / no .env mounted
+  # - Read-only root filesystem & read-only dataset storage mount
+  sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - analyst_storage:/storage:ro
+    environment:
+      SANDBOX_STORAGE_ROOT: /storage
+      SANDBOX_PORT: "9000"
+    networks:
+      - sandbox_net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 1.0
 
   backend:
     build:
@@ -34,17 +67,24 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-analyst}:${POSTGRES_PASSWORD:-analyst_dev_password}@postgres:5432/${POSTGRES_DB:-analyst_db}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-analyst}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-analyst_db}
       REDIS_URL: redis://redis:6379/0
       STORAGE_DIR: /app/storage
+      SANDBOX_MODE: container
+      SANDBOX_SERVICE_URL: http://sandbox:9000
     volumes:
       - analyst_storage:/app/storage
     ports:
       - "8000:8000"
+    networks:
+      - backend_net
+      - sandbox_net
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      sandbox:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
@@ -62,11 +102,13 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-analyst}:${POSTGRES_PASSWORD:-analyst_dev_password}@postgres:5432/${POSTGRES_DB:-analyst_db}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-analyst}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-analyst_db}
       REDIS_URL: redis://redis:6379/0
       STORAGE_DIR: /app/storage
     volumes:
       - analyst_storage:/app/storage
+    networks:
+      - backend_net
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,8 +131,15 @@ services:
       NODE_ENV: production
     ports:
       - "3000:3000"
+    networks:
+      - backend_net
     depends_on:
       - backend
+
+networks:
+  backend_net:
+  sandbox_net:
+    internal: true
 
 volumes:
   postgres_data:

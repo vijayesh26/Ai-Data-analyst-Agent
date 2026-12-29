@@ -16,6 +16,10 @@ _TEST_TMP = Path(tempfile.mkdtemp(prefix="analyst_pytest_"))
 os.environ["DATABASE_URL"] = f"sqlite:///{(_TEST_TMP / 'test.db').as_posix()}"
 os.environ["STORAGE_DIR"] = str(_TEST_TMP / "storage")
 os.environ["JWT_SECRET_KEY"] = "test-secret-key-which-is-at-least-32-characters-long"
+os.environ["INITIAL_ADMIN_EMAIL"] = ""
+os.environ["INITIAL_ADMIN_PASSWORD"] = ""
+os.environ["TRUSTED_PROXY_IPS"] = ""
+os.environ["SANDBOX_MODE"] = "subprocess"
 os.environ["LLM_PROVIDER"] = "local"
 os.environ["RATE_LIMIT_ENABLED"] = "true"
 os.environ["RATE_LIMIT_REQUESTS_PER_MINUTE"] = "500"

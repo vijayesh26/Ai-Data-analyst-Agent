@@ -9,6 +9,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.client_ip import resolve_client_ip
 from app.database import get_db
 from app.logging_config import user_id_ctx
 from app.models import Dataset, User
@@ -83,7 +84,5 @@ def get_owned_dataset(
 
 
 def get_client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else None
+    ip = resolve_client_ip(request)
+    return None if ip == "unknown" else ip

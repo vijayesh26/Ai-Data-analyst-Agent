@@ -3,40 +3,41 @@
 @tailwind utilities;
 
 :root {
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface-elevated: #f1f5f9;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --muted: #64748b;
-  --primary: #2563eb;
-  --primary-foreground: #ffffff;
-  --accent: #0ea5e9;
+  /* Space-separated RGB channels so Tailwind opacity modifiers (e.g. bg-primary/10) work correctly */
+  --bg: 248 250 252;
+  --surface: 255 255 255;
+  --surface-elevated: 241 245 249;
+  --border: 226 232 240;
+  --text: 15 23 42;
+  --muted: 100 116 139;
+  --primary: 37 99 235;
+  --primary-foreground: 255 255 255;
+  --accent: 14 165 233;
 }
 
 .dark {
-  --bg: #0b1120;
-  --surface: #111827;
-  --surface-elevated: #1e293b;
-  --border: #263244;
-  --text: #f1f5f9;
-  --muted: #94a3b8;
-  --primary: #3b82f6;
-  --primary-foreground: #ffffff;
-  --accent: #38bdf8;
+  --bg: 11 17 32;
+  --surface: 17 24 39;
+  --surface-elevated: 30 41 59;
+  --border: 38 50 68;
+  --text: 241 245 249;
+  --muted: 148 163 184;
+  --primary: 59 130 246;
+  --primary-foreground: 255 255 255;
+  --accent: 56 189 248;
 }
 
 * {
   box-sizing: border-box;
-  border-color: var(--border);
+  border-color: rgb(var(--border));
 }
 
 html,
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--bg);
-  color: var(--text);
+  background-color: rgb(var(--bg));
+  color: rgb(var(--text));
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
 }

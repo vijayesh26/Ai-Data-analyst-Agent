@@ -120,7 +120,7 @@ def run_analyst_agent(
                     "peak_memory_mb": sbx.peak_memory_mb,
                     "row_count": sbx.row_count,
                     "truncated": sbx.truncated,
-                    "sandbox": "isolated_subprocess_no_network",
+                    "sandbox": f"isolated_{sbx.sandbox_backend}_no_network",
                     "stdout": sbx.stdout[:1000] if sbx.stdout else "",
                 },
                 "clarification_options": None,

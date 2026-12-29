@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 
 from fastapi import HTTPException, Request, status
 
+from app.client_ip import resolve_client_ip
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,4 @@ rate_limiter = RateLimiter()
 def client_identifier(request: Request, user_id: str | None = None) -> str:
     if user_id:
         return f"user:{user_id}"
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    host = forwarded or (request.client.host if request.client else "unknown")
-    return f"ip:{host}"
+    return f"ip:{resolve_client_ip(request)}"
