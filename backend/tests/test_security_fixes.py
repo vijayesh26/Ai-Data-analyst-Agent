@@ -446,3 +446,61 @@ def test_cloud_render_and_https_only_mobile_config():
     app_js = (REPO_ROOT / "mobile" / "www" / "app.js").read_text(encoding="utf-8")
     assert ":8000" not in app_js
     assert "serverInput" not in app_js
+
+
+# ---------------------------------------------------------------------------
+# College demo flags: DISABLE_PUBLIC_REGISTRATION + SYNC_REPORTS_ONLY
+# ---------------------------------------------------------------------------
+def test_college_demo_flags_disable_registration_and_sync_reports(client: TestClient, monkeypatch):
+    from unittest.mock import patch
+
+    from tests.conftest import build_sales_csv_bytes
+
+    monkeypatch.setenv("DISABLE_PUBLIC_REGISTRATION", "true")
+    monkeypatch.setenv("SYNC_REPORTS_ONLY", "true")
+    monkeypatch.setenv("INITIAL_ADMIN_EMAIL", "demo@college.edu")
+    monkeypatch.setenv("INITIAL_ADMIN_PASSWORD", "DemoCollegePass123!")
+    get_settings.cache_clear()
+    try:
+        # Public registration MUST be blocked
+        reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": "outsider@example.com", "full_name": "Outsider", "password": "StrongPass123!"},
+        )
+        assert reg.status_code == 403
+
+        # Single demo login created from env vars works cleanly
+        bootstrap_initial_admin()
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "demo@college.edu", "password": "DemoCollegePass123!"},
+        )
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        # Upload & ask chat question
+        ds = client.post(
+            "/api/v1/datasets/upload",
+            headers=headers,
+            files={"file": ("sales.csv", build_sales_csv_bytes(False), "text/csv")},
+        ).json()
+
+        # Even with run_async=True, SYNC_REPORTS_ONLY executes synchronously without queueing
+        def _must_not_enqueue(*_args, **_kwargs):
+            raise AssertionError("enqueue_report_job must not be called when SYNC_REPORTS_ONLY=true")
+
+        with patch("app.routers.reports.enqueue_report_job", side_effect=_must_not_enqueue):
+            rep = client.post(
+                "/api/v1/reports",
+                headers=headers,
+                json={"dataset_id": ds["id"], "title": "Demo Sync PDF", "report_format": "pdf", "run_async": True},
+            )
+        assert rep.status_code == 201, rep.text
+        data = rep.json()
+        assert data["status"] == "ready"
+        assert data["job_id"] is None
+
+        dl = client.get(f"/api/v1/reports/{data['id']}/download", headers=headers)
+        assert dl.status_code == 200 and dl.content.startswith(b"%PDF")
+    finally:
+        get_settings.cache_clear()

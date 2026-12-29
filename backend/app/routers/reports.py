@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.database import get_db
 from app.deps import get_client_ip, get_current_user
 from app.models import AnalysisSession, BackgroundJob, Dataset, Report, User
@@ -47,7 +48,8 @@ def create_report(
     db.commit()
     db.refresh(report)
 
-    if payload.run_async:
+    settings = get_settings()
+    if payload.run_async and not settings.sync_reports_only:
         job = enqueue_report_job(db, current_user.id, report.id)
         report.job_id = job.id
         db.commit()

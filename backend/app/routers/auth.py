@@ -49,6 +49,11 @@ def _issue_tokens(db: Session, user: User) -> TokenResponse:
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)):
     settings = get_settings()
+    if settings.disable_public_registration:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled for this demo.",
+        )
     rate_limiter.check(f"auth:{client_identifier(request)}", settings.rate_limit_auth_per_minute, 60)
 
     existing = db.query(User).filter(User.email == payload.email).first()

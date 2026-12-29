@@ -44,10 +44,12 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
 
-    # Initial admin bootstrap (NEVER auto-promote the first random registrant)
+    # Initial admin / demo account (NEVER auto-promote the first random registrant)
     initial_admin_email: str = ""
     initial_admin_password: str = ""
     initial_admin_name: str = "Administrator"
+    disable_public_registration: bool = False  # Set true for single-login college/public demos
+    sync_reports_only: bool = False  # Set true on Cloud Run so reports finish inside the HTTP request
 
     # Reverse-proxy trust: X-Forwarded-For is honored ONLY when direct peer matches one of these IPs/CIDRs
     trusted_proxy_ips: str = ""
