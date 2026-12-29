@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from app.client_ip import resolve_client_ip
 from app.config import Settings, get_settings
 from app.main import bootstrap_initial_admin
-from app.services.ingestion import extract_schema, save_parquet
+from app.services.ingestion import extract_schema, parse_tabular_bytes, save_parquet
 from app.services.llm.local_planner import LocalAnalyticalPlanner
 from app.services.sandbox import execute_in_sandbox
 from tests.conftest import make_auth_headers
@@ -257,3 +257,69 @@ def test_fix8_default_anthropic_model_is_claude_sonnet_5_6(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
     assert Settings(_env_file=None, jwt_secret_key="x" * 48).anthropic_model == "claude-sonnet-5-6"
     assert "ANTHROPIC_MODEL=claude-sonnet-5-6" in (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Exact-number regression tests on sample_data/sales_analytics_demo.csv
+# ---------------------------------------------------------------------------
+def test_sample_dataset_exact_natural_language_questions(tmp_path):
+    csv_bytes = (REPO_ROOT / "sample_data" / "sales_analytics_demo.csv").read_bytes()
+    df = parse_tabular_bytes(csv_bytes, ".csv")
+    pq = tmp_path / "sales_analytics_demo.parquet"
+    save_parquet(df, pq)
+    schema = extract_schema(df)
+    planner = LocalAnalyticalPlanner()
+
+    def _run(question: str):
+        resp = planner.generate_with_tools(question=question, schema=schema, history=[])
+        tc = resp.tool_calls[0]
+        if tc.name != "run_sql":
+            return tc.name, tc.arguments, None
+        sql = tc.arguments["sql"]
+        sbx = execute_in_sandbox(pq, sql, language="sql", memory_mb=256)
+        assert sbx.success, f"SQL failed for {question!r}: {sql} -> {sbx.error}"
+        return "run_sql", sbx.rows, sql
+
+    # 1. "Which month had the lowest revenue?" -> 2025-02 (105699.50)
+    kind, rows, sql = _run("Which month had the lowest revenue?")
+    assert kind == "run_sql", rows
+    assert "ORDER BY" in sql.upper() and "ASC" in sql.upper()
+    assert rows[0]["period"] == "2025-02"
+    assert rows[0]["total_revenue"] == 105699.5
+
+    # 2. "Which month had the highest revenue in Europe?" -> 2025-09 (160516.65)
+    kind, rows, sql = _run("Which month had the highest revenue in Europe?")
+    assert kind == "run_sql", rows
+    assert "ORDER BY" in sql.upper() and "DESC" in sql.upper()
+    assert "EUROPE" in sql.upper()
+    assert rows[0]["period"] == "2025-09"
+    assert rows[0]["total_revenue"] == 160516.65
+
+    # 3. "Total revenue last month" -> 2025-12 (141099.16, 9 matching rows)
+    kind, rows, sql = _run("Total revenue last month")
+    assert kind == "run_sql", rows
+    assert "LATEST_MONTH" in sql.upper()
+    assert rows[0]["period"] == "2025-12"
+    assert rows[0]["total_revenue"] == 141099.16
+    assert rows[0]["matching_rows"] == 9
+
+    # 4. "Which region had the highest profit in March 2024?"
+    #    MUST rank by TOTAL (SUM) profit -> Asia Pacific (57522.55), NOT max single order!
+    kind, rows, sql = _run("Which region had the highest profit in March 2024?")
+    assert kind == "run_sql", rows
+    assert "SUM(" in sql.upper() and "MAX(" not in sql.upper()
+    assert "EXTRACT(MONTH" in sql.upper() and "EXTRACT(YEAR" in sql.upper()
+    assert rows[0]["region"] == "Asia Pacific"
+    assert rows[0]["total_profit"] == 57522.55
+    assert rows[0]["record_count"] == 7
+
+    # Unsupported relative time phrases MUST refuse instead of ignoring them
+    for bad_q in (
+        "Total revenue yesterday",
+        "Total revenue last quarter",
+        "Total revenue this year",
+        "Total revenue last week",
+    ):
+        kind, args, _ = _run(bad_q)
+        assert kind == "request_clarification", f"Expected refusal for {bad_q!r}, got {args}"
+        assert "cannot reliably answer" in args["question"].lower()
