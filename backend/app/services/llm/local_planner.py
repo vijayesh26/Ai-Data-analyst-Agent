@@ -493,6 +493,18 @@ class LocalAnalyticalPlanner(LLMProvider):
         if _RANKING_WORD_RE.search(q_rank) and "ORDER BY" not in sql_up:
             return "ranking word in question was not applied in the SQL query."
 
+        # Grouping check: if user asked "by/per/across/each <col>", SQL MUST GROUP BY that column!
+        m_grp = re.search(r"\b(?:by|per|across|each)\s+([a-z0-9_]+)\b", ql)
+        if m_grp:
+            grp_tok = m_grp.group(1)
+            if grp_tok not in {"day", "week", "month", "quarter", "year", "order", "row", "record"}:
+                if "GROUP BY" not in sql_up or grp_tok.upper() not in sql_up:
+                    return f"grouping 'by {grp_tok}' was not applied in the SQL query."
+
+        # Percentage check
+        if re.search(r"\b(percent|percentage|pct|share|proportion)\b", ql) and "PCT_SHARE" not in sql_up:
+            return "percentage calculation was not applied in the SQL query."
+
         return None
 
     def _cannot_answer(self, reason: str, schema: list[dict[str, Any]]) -> LLMResponse:
@@ -643,10 +655,87 @@ class LocalAnalyticalPlanner(LLMProvider):
                 ],
             )
 
-        # 3. Relative "last month" / "latest month" / "most recent month" aggregate query
+        # 3. Relative "last month" / "latest month" / "most recent month" (preserving "by <col>" grouping & ranking!)
         if wants_latest_month:
             dt_col = dt_cols[0]["name"]
             metric = self._pick_primary_metric(q, non_filter_matched, numeric_cols)
+            group_dim = self._pick_dimension_for_grouping(q, schema, filtered_cols)
+            order_dir = "ASC" if re.search(r"\b(bottom|worst|lowest|smallest|least|cheapest)\b", ql) else "DESC"
+            is_which_winner = bool(re.search(r"\bwhich\b", ql)) and bool(_RANKING_WORD_RE.search(re.sub(r"\bmost\s+recent\b", "", ql)))
+            top_n = 1 if is_which_winner else self._extract_top_n(q, default=15)
+
+            explicit_single = bool(re.search(r"\b(single|per\s+order|largest\s+order|smallest\s+order)\b", ql))
+            agg_fn, agg_label = "SUM", "total"
+            if re.search(r"\b(average|avg|mean)\b", ql):
+                agg_fn, agg_label = "AVG", "avg"
+            elif re.search(r"\b(median)\b", ql):
+                agg_fn, agg_label = "MEDIAN", "median"
+            elif explicit_single and re.search(r"\b(max|maximum|highest|largest|peak)\b", ql):
+                agg_fn, agg_label = "MAX", "max"
+            elif explicit_single and re.search(r"\b(min|minimum|lowest|smallest)\b", ql):
+                agg_fn, agg_label = "MIN", "min"
+            elif re.search(r"\b(count|frequency|distribution)\b", ql) and not re.search(
+                r"\b(revenue|sales|profit|amount|total|sum)\b", ql
+            ):
+                agg_fn, agg_label = "COUNT", "count"
+
+            # Percentage share for last month (grouped by dimension)
+            if re.search(r"\b(percent|percentage|pct|share|proportion)\b", ql):
+                if group_dim is not None and metric:
+                    sql = (
+                        f"WITH bounds AS ("
+                        f"SELECT DATE_TRUNC('month', MAX(CAST({_q(dt_col)} AS TIMESTAMP))) AS latest_month "
+                        f"FROM data WHERE {_q(dt_col)} IS NOT NULL"
+                        f"), grp AS ("
+                        f"SELECT strftime(b.latest_month, '%Y-%m') AS period, "
+                        f"TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
+                        f"SUM(CAST({_q(metric['name'])} AS DOUBLE)) AS val "
+                        f"FROM data CROSS JOIN bounds b "
+                        f"WHERE DATE_TRUNC('month', CAST({_q(dt_col)} AS TIMESTAMP)) = b.latest_month{and_sql} "
+                        f"GROUP BY 1, 2"
+                        f") SELECT period, {_q(group_dim['name'])}, ROUND(val, 2) AS total_{metric['name']}, "
+                        f"ROUND(100.0 * val / NULLIF(SUM(val) OVER (), 0), 2) AS pct_share "
+                        f"FROM grp ORDER BY pct_share DESC NULLS LAST"
+                    )
+                    return self._sql_response(
+                        q, schema, f"Compute percentage share of '{metric['name']}' by '{group_dim['name']}' for the latest month.",
+                        sql, wants_latest_month=True, predicates=predicates,
+                    )
+                return self._cannot_answer("percentage with relative month requires a grouping column and metric.", schema)
+
+            if group_dim is not None:
+                eff_metric = metric or (numeric_cols[0] if numeric_cols and agg_fn != "COUNT" else None)
+                if eff_metric and agg_fn != "COUNT":
+                    sql = (
+                        f"WITH bounds AS ("
+                        f"SELECT DATE_TRUNC('month', MAX(CAST({_q(dt_col)} AS TIMESTAMP))) AS latest_month "
+                        f"FROM data WHERE {_q(dt_col)} IS NOT NULL"
+                        f") SELECT strftime(b.latest_month, '%Y-%m') AS period, "
+                        f"TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
+                        f"ROUND({agg_fn}(CAST({_q(eff_metric['name'])} AS DOUBLE)), 2) AS {agg_label}_{eff_metric['name']}, "
+                        f"COUNT(*) AS matching_rows "
+                        f"FROM data CROSS JOIN bounds b "
+                        f"WHERE DATE_TRUNC('month', CAST({_q(dt_col)} AS TIMESTAMP)) = b.latest_month{and_sql} "
+                        f"GROUP BY 1, 2 ORDER BY 3 {order_dir} NULLS LAST LIMIT {top_n}"
+                    )
+                    plan_msg = f"Compute {agg_fn}('{eff_metric['name']}') grouped by '{group_dim['name']}' for the most recent month in the dataset."
+                else:
+                    sql = (
+                        f"WITH bounds AS ("
+                        f"SELECT DATE_TRUNC('month', MAX(CAST({_q(dt_col)} AS TIMESTAMP))) AS latest_month "
+                        f"FROM data WHERE {_q(dt_col)} IS NOT NULL"
+                        f") SELECT strftime(b.latest_month, '%Y-%m') AS period, "
+                        f"TRIM(CAST({_q(group_dim['name'])} AS VARCHAR)) AS {_q(group_dim['name'])}, "
+                        f"COUNT(*) AS matching_rows "
+                        f"FROM data CROSS JOIN bounds b "
+                        f"WHERE DATE_TRUNC('month', CAST({_q(dt_col)} AS TIMESTAMP)) = b.latest_month{and_sql} "
+                        f"GROUP BY 1, 2 ORDER BY 3 {order_dir} LIMIT {top_n}"
+                    )
+                    plan_msg = f"Count rows grouped by '{group_dim['name']}' for the most recent month in the dataset."
+                return self._sql_response(
+                    q, schema, plan_msg, sql, wants_latest_month=True, predicates=predicates,
+                )
+
             if metric:
                 sql = (
                     f"WITH bounds AS ("

@@ -313,12 +313,27 @@ def test_sample_dataset_exact_natural_language_questions(tmp_path):
     assert rows[0]["total_profit"] == 57522.55
     assert rows[0]["record_count"] == 7
 
-    # Unsupported relative time phrases MUST refuse instead of ignoring them
+    # 5. "Total revenue by region last month" -> keeps BOTH "by region" grouping AND "2025-12" filter!
+    kind, rows, sql = _run("Total revenue by region last month")
+    assert kind == "run_sql", rows
+    assert "LATEST_MONTH" in sql.upper() and "GROUP BY" in sql.upper() and '"REGION"' in sql.upper()
+    assert all(r["period"] == "2025-12" for r in rows)
+    by_region = {r["region"]: (r["total_revenue"], r["matching_rows"]) for r in rows}
+    assert by_region == {
+        "North America": (54634.94, 3),
+        "Europe": (38192.96, 3),
+        "Latin America": (27071.62, 1),
+        "Asia Pacific": (21199.64, 2),
+    }
+
+    # Unsupported grouping column / unapplied part MUST refuse instead of silently dropping it
     for bad_q in (
         "Total revenue yesterday",
         "Total revenue last quarter",
         "Total revenue this year",
         "Total revenue last week",
+        "Total revenue by nonexistent_col last month",
+        "Total percentage of revenue last month",
     ):
         kind, args, _ = _run(bad_q)
         assert kind == "request_clarification", f"Expected refusal for {bad_q!r}, got {args}"
